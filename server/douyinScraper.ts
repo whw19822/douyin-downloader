@@ -239,7 +239,10 @@ export async function fetchSingleAwemeBySharePage(
         redirect: 'follow',
         signal: controller.signal,
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        continue;
+      }
       const html = await res.text();
       const routerData = extractRouterDataFromHtml(html);
       if (!routerData) continue;

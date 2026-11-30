@@ -23,12 +23,17 @@ import {
 } from '../src/lib/types';
 import {
   discoverWorksForLink,
+  fetchSingleAwemeBySharePage,
   type CreatorProfileSummary,
   type ScrapeProgressUpdate,
 } from './douyinScraper';
 import {
   downloadAwemeMediaToDisk,
+  hasExpiredItemMediaUrls,
+  isDouyinMediaUrlExpired,
+  MediaHttpStatusError,
   OversizedVideoError,
+  probeOriginalVideoUrl,
   type DownloadedFileRecord,
 } from './mediaDownloader';
 import {
@@ -239,6 +244,7 @@ export class BatchJobStore {
   private discoverySessions = new Map<string, DiscoverySessionState>();
   private lastSummaryRefreshAt = new Map<string, number>();
   private persistStateTimer: ReturnType<typeof setTimeout> | null = null;
+  private chromiumRefreshTail: Promise<void> = Promise.resolve();
   private persistence: PersistenceStore | null = null;
   private initialized = false;
 
@@ -1126,6 +1132,138 @@ export class BatchJobStore {
     this.persistStateNow();
   }
 
+  private async runSerializedChromiumRefresh<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.chromiumRefreshTail;
+    let release!: () => void;
+    this.chromiumRefreshTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async refreshJobItemMediaUrls(
+    item: JobItem,
+    settings: BatchSettings,
+    signal: AbortSignal,
+    options: { skipVideoUriProbe?: boolean } = {},
+  ): Promise<{ refreshed: boolean; refreshedByProbe: boolean }> {
+    if (signal.aborted || !item.awemeId) {
+      return { refreshed: false, refreshedByProbe: false };
+    }
+
+    let refreshed = false;
+    let refreshedByProbe = false;
+
+    // Tier 1 (Videos with videoUri): ~200ms zero-browser probe via X-Bogus/snssdk play endpoint
+    if (
+      item.type !== 'gallery' &&
+      !options.skipVideoUriProbe &&
+      item.videoUri?.trim()
+    ) {
+      const probed = await probeOriginalVideoUrl(item.videoUri, 0, {
+        cookieString: settings.cookieString,
+        isNeedSetCookie: item.isNeedSetCookie,
+        signal,
+      }).catch(() => null);
+      if (probed?.url) {
+        item.mediaUrl = probed.url;
+        if (probed.sizeBytes > 0) {
+          item.sizeBytes = probed.sizeBytes;
+        }
+        refreshed = true;
+        refreshedByProbe = true;
+      }
+    }
+
+    if (signal.aborted) {
+      return { refreshed, refreshedByProbe };
+    }
+
+    // Tier 2 (Galleries, expired accessory URLs, or video fallback): ~300ms lightweight share-page HTTP fetch
+    const needsCoverRefresh =
+      settings.includeCover &&
+      Boolean(item.coverUrl) &&
+      isDouyinMediaUrlExpired(item.coverUrl);
+    const needsShareFetch =
+      !refreshed || item.type === 'gallery' || needsCoverRefresh;
+
+    if (needsShareFetch) {
+      const shareMedia = await fetchSingleAwemeBySharePage(
+        item.awemeId,
+        settings.videoQuality,
+        settings.cookieString,
+        item.type === 'gallery',
+      ).catch(() => null);
+
+      if (shareMedia && shareMedia.awemeId === item.awemeId) {
+        if (item.type === 'gallery' && shareMedia.imageUrls.length > 0) {
+          item.imageUrls = shareMedia.imageUrls;
+          item.imageCount = shareMedia.imageUrls.length;
+          refreshed = true;
+        } else if (!refreshed && shareMedia.videoUrl) {
+          item.mediaUrl = shareMedia.videoUrl;
+          if (shareMedia.videoUri) item.videoUri = shareMedia.videoUri;
+          if (shareMedia.sizeBytes > 0) item.sizeBytes = shareMedia.sizeBytes;
+          refreshed = true;
+        }
+        if (shareMedia.coverUrl) item.coverUrl = shareMedia.coverUrl;
+        if (shareMedia.musicUrl) item.musicUrl = shareMedia.musicUrl;
+        if (shareMedia.avatarUrl) item.avatarUrl = shareMedia.avatarUrl;
+      }
+    }
+
+    if (refreshed || signal.aborted) {
+      return { refreshed, refreshedByProbe };
+    }
+
+    // Tier 3 (Cookie-gated works fallback): single-work Chromium lookup behind a mutex
+    // so concurrent download workers never launch parallel browser windows.
+    const canonicalUrl =
+      item.type === 'gallery'
+        ? `https://www.douyin.com/note/${encodeURIComponent(item.awemeId)}`
+        : `https://www.douyin.com/video/${encodeURIComponent(item.awemeId)}`;
+
+    const discovered = await this.runSerializedChromiumRefresh(async () => {
+      if (signal.aborted) return null;
+      return discoverWorksForLink(
+        {
+          id: `refresh-${item.awemeId}`,
+          originalUrl: canonicalUrl,
+          resolvedUrl: canonicalUrl,
+          type: item.type === 'gallery' ? 'gallery' : 'video',
+          targetId: item.awemeId,
+          supported: true,
+          label: item.type === 'gallery' ? '图文作品' : '单条视频',
+        },
+        settings,
+      ).catch(() => null);
+    });
+
+    const fresh = discovered?.works.find((w) => w.awemeId === item.awemeId);
+    if (fresh) {
+      if (item.type === 'gallery' && fresh.imageUrls.length > 0) {
+        item.imageUrls = fresh.imageUrls;
+        item.imageCount = fresh.imageUrls.length;
+        refreshed = true;
+      } else if (fresh.videoUrl) {
+        item.mediaUrl = fresh.videoUrl;
+        if (fresh.videoUri) item.videoUri = fresh.videoUri;
+        if (fresh.sizeBytes > 0) item.sizeBytes = fresh.sizeBytes;
+        refreshed = true;
+      }
+      if (fresh.coverUrl) item.coverUrl = fresh.coverUrl;
+      if (fresh.musicUrl) item.musicUrl = fresh.musicUrl;
+      if (fresh.avatarUrl) item.avatarUrl = fresh.avatarUrl;
+    }
+
+    return { refreshed, refreshedByProbe };
+  }
+
   private async downloadSingleItem(
     job: BatchJob,
     item: JobItem,
@@ -1165,6 +1303,19 @@ export class BatchJobStore {
       this.schedulePersistState();
     };
 
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          itemController.signal.removeEventListener('abort', onAbortSleep);
+          resolve();
+        }, ms);
+        const onAbortSleep = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        itemController.signal.addEventListener('abort', onAbortSleep, { once: true });
+      });
+
     try {
       const maxVideoSizeBytes =
         !options?.ignoreSizeLimit && settings.maxVideoSizeMb > 0
@@ -1194,7 +1345,49 @@ export class BatchJobStore {
       item.updatedAt = new Date().toISOString();
       this.refreshJobSummary(job);
 
-      const maxAttempts = Math.max(1, settings.retryTimes + 1);
+      let skipOriginalProbe = false;
+      let proactiveUsedProbe = false;
+      let reactiveRefreshCount = 0;
+
+      // Proactive check: if the queued CDN URL already expired (e.g. overnight 3,000-item queue),
+      // refresh it BEFORE hitting CDN with a guaranteed HTTP 403.
+      if (hasExpiredItemMediaUrls(item)) {
+        item.message = '检测到直链签名已过期，正在自动续签最新直链...';
+        item.updatedAt = new Date().toISOString();
+        this.refreshJobSummaryThrottled(job);
+        const refreshRes = await this.refreshJobItemMediaUrls(
+          item,
+          settings,
+          itemController.signal,
+        );
+        if (isCancelled()) {
+          markItemCancelled();
+          return;
+        }
+        if (refreshRes.refreshed) {
+          skipOriginalProbe = refreshRes.refreshedByProbe;
+          proactiveUsedProbe = refreshRes.refreshedByProbe;
+          if (
+            maxVideoSizeBytes > 0 &&
+            item.type === 'video' &&
+            item.sizeBytes > maxVideoSizeBytes
+          ) {
+            item.status = 'skipped';
+            item.skippedReason = 'oversized';
+            item.progress = 100;
+            item.downloadReady = false;
+            item.message = `视频体积 ${(item.sizeBytes / 1048576).toFixed(1)} MB 超过阈值 ${settings.maxVideoSizeMb} MB，已自动跳过（可点右侧单独下载）`;
+            item.updatedAt = new Date().toISOString();
+            this.refreshJobSummary(job);
+            this.schedulePersistState();
+            return;
+          }
+          item.message = '已自动续签最新直链，开始下载...';
+          item.updatedAt = new Date().toISOString();
+        }
+      }
+
+      let maxAttempts = Math.max(1, settings.retryTimes + 1);
       let lastError = '下载失败';
 
       const useGdriveDesktop = settings.storageTarget === 'gdrive_desktop';
@@ -1270,6 +1463,7 @@ export class BatchJobStore {
               rootDirOverride: tempStagingDir,
               mode: item.mode,
               maxVideoSizeBytes: maxVideoSizeBytes || undefined,
+              skipOriginalProbe,
               onProgress: (percent, message) => {
                 if (isCancelled()) return;
                 item.progress = useGdriveDesktop
@@ -1399,22 +1593,52 @@ export class BatchJobStore {
             markItemCancelled();
             return;
           }
+
+          // Reactive auto-refresh when CDN rejects an expired/forbidden URL (HTTP 403/410/401)
+          const isAuthOrExpiredStatus =
+            err instanceof MediaHttpStatusError &&
+            (err.status === 403 || err.status === 410 || err.status === 401);
+
+          if (isAuthOrExpiredStatus && reactiveRefreshCount < 1) {
+            reactiveRefreshCount += 1;
+            item.message = `CDN 返回 HTTP ${err.status}（直链过期或失效），正在自动刷新该作品最新直链...`;
+            item.updatedAt = new Date().toISOString();
+            this.refreshJobSummaryThrottled(job);
+            const refreshRes = await this.refreshJobItemMediaUrls(
+              item,
+              settings,
+              itemController.signal,
+              { skipVideoUriProbe: proactiveUsedProbe },
+            );
+            if (isCancelled()) {
+              markItemCancelled();
+              return;
+            }
+            if (refreshRes.refreshed) {
+              skipOriginalProbe = refreshRes.refreshedByProbe;
+              // Grant a bonus retry slot so even retryTimes=0 recovers from 403 expiration
+              if (attempt >= maxAttempts) {
+                maxAttempts = attempt + 1;
+              }
+              item.retries = attempt;
+              item.message = '已刷新最新直链，正在重新下载...';
+              item.updatedAt = new Date().toISOString();
+              await sleepAbortable(1_200);
+              continue;
+            }
+          }
+
           lastError = err instanceof Error ? err.message : 'CDN 下载异常';
           if (attempt < maxAttempts && !isCancelled()) {
+            const backoffMs =
+              err instanceof MediaHttpStatusError &&
+              (err.status === 429 || err.status === 403)
+                ? 2_500 * attempt
+                : 800 * attempt;
             item.retries = attempt;
             item.message = `下载失败（${lastError}），准备第 ${attempt} 次重试...`;
             item.updatedAt = new Date().toISOString();
-            await new Promise<void>((resolve) => {
-              const timer = setTimeout(() => {
-                itemController.signal.removeEventListener('abort', onAbortSleep);
-                resolve();
-              }, 800 * attempt);
-              const onAbortSleep = () => {
-                clearTimeout(timer);
-                resolve();
-              };
-              itemController.signal.addEventListener('abort', onAbortSleep, { once: true });
-            });
+            await sleepAbortable(backoffMs);
           }
         }
       }

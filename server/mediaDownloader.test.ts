@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   guessImageExt,
+  hasExpiredItemMediaUrls,
   isAllowedMediaHost,
+  isDouyinMediaUrlExpired,
+  MediaHttpStatusError,
   probeOriginalVideoUrl,
   resolveMediaOutputLocation,
 } from './mediaDownloader';
@@ -295,4 +298,76 @@ test('probeOriginalVideoUrl signs desktop play URL with X-Bogus, falls back to s
     })) as unknown as typeof fetch,
   });
   assert.equal(promoted4k?.url, 'https://v26-web.douyinvod.com/4k-hevc.mp4');
+});
+
+test('isDouyinMediaUrlExpired and hasExpiredItemMediaUrls detect expired x-expires signatures accurately', () => {
+  const nowSec = 1_764_560_000;
+  const nowMs = nowSec * 1000;
+
+  // Already expired (1 hour ago)
+  assert.equal(
+    isDouyinMediaUrlExpired(
+      `https://v3-web.douyinvod.com/abc.mp4?x-expires=${nowSec - 3600}&x-signature=sig`,
+      nowMs,
+    ),
+    true,
+  );
+  // Expiring within 90s buffer
+  assert.equal(
+    isDouyinMediaUrlExpired(
+      `https://v3-web.douyinvod.com/abc.mp4?x-expires=${nowSec + 45}`,
+      nowMs,
+    ),
+    true,
+  );
+  // Still valid (2 hours remaining)
+  assert.equal(
+    isDouyinMediaUrlExpired(
+      `https://v3-web.douyinvod.com/abc.mp4?x-expires=${nowSec + 7200}`,
+      nowMs,
+    ),
+    false,
+  );
+  // Millisecond timestamp format
+  assert.equal(
+    isDouyinMediaUrlExpired(
+      `https://p3-sign.douyinpic.com/img.jpeg?expires=${(nowSec - 10) * 1000}`,
+      nowMs,
+    ),
+    true,
+  );
+  // URL without expiry param is not prematurely treated as expired
+  assert.equal(
+    isDouyinMediaUrlExpired('https://v3-web.douyinvod.com/no-exp.mp4', nowMs),
+    false,
+  );
+
+  // Gallery detects if any single image URL expired
+  assert.equal(
+    hasExpiredItemMediaUrls(
+      {
+        type: 'gallery',
+        imageUrls: [
+          `https://p3-sign.douyinpic.com/1.jpeg?x-expires=${nowSec + 7200}`,
+          `https://p3-sign.douyinpic.com/2.jpeg?x-expires=${nowSec - 60}`,
+        ],
+      },
+      nowMs,
+    ),
+    true,
+  );
+  assert.equal(
+    hasExpiredItemMediaUrls(
+      {
+        type: 'video',
+        mediaUrl: `https://v3-web.douyinvod.com/ok.mp4?x-expires=${nowSec + 7200}`,
+      },
+      nowMs,
+    ),
+    false,
+  );
+
+  const err = new MediaHttpStatusError(403);
+  assert.equal(err.status, 403);
+  assert.match(err.message, /403/);
 });

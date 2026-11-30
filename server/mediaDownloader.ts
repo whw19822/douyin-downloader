@@ -85,6 +85,57 @@ export class OversizedVideoError extends Error {
   }
 }
 
+export class MediaHttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message?: string) {
+    super(message || `CDN 下载失败 (HTTP ${status})`);
+    this.name = 'MediaHttpStatusError';
+    this.status = status;
+  }
+}
+
+export function isDouyinMediaUrlExpired(
+  rawUrl?: string,
+  nowMs = Date.now(),
+  bufferSec = 90,
+): boolean {
+  if (!rawUrl || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const rawExp =
+      parsed.searchParams.get('x-expires') ||
+      parsed.searchParams.get('expires') ||
+      parsed.searchParams.get('expire');
+    if (!rawExp) return false;
+    const numeric = Number(rawExp);
+    if (!Number.isFinite(numeric) || numeric <= 0) return false;
+    const expMs = numeric < 1e12 ? numeric * 1000 : numeric;
+    return expMs <= nowMs + bufferSec * 1000;
+  } catch {
+    return false;
+  }
+}
+
+export function hasExpiredItemMediaUrls(
+  item: {
+    type: string;
+    mediaUrl?: string;
+    imageUrls?: string[];
+  },
+  nowMs = Date.now(),
+  bufferSec = 90,
+): boolean {
+  if (item.type === 'gallery') {
+    if (!Array.isArray(item.imageUrls) || item.imageUrls.length === 0) {
+      return true;
+    }
+    return item.imageUrls.some((u) => isDouyinMediaUrlExpired(u, nowMs, bufferSec));
+  }
+  if (!item.mediaUrl) return true;
+  return isDouyinMediaUrlExpired(item.mediaUrl, nowMs, bufferSec);
+}
+
 export function guessImageExt(url: string, contentType?: string | null): string {
   const ct = (contentType || '').toLowerCase();
   if (ct.includes('png')) return '.png';
@@ -260,7 +311,7 @@ async function downloadBinaryFile(
 
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => undefined);
-    throw new Error(`CDN 下载失败 (HTTP ${response.status})`);
+    throw new MediaHttpStatusError(response.status);
   }
 
   if (!isAllowedMediaHost(response.url)) {
@@ -432,6 +483,7 @@ export async function downloadAwemeMediaToDisk(
     rootDirOverride?: string;
     mode?: DownloadMode;
     maxVideoSizeBytes?: number;
+    skipOriginalProbe?: boolean;
   } = {},
 ): Promise<MediaDownloadResult> {
   const { rootDir, itemDir, safeStem } = resolveMediaOutputLocation(
@@ -487,6 +539,7 @@ export async function downloadAwemeMediaToDisk(
     const sourcePixels = (media.sourceWidth || 0) * (media.sourceHeight || 0);
     const hasHigherResSource = sourcePixels > 0 && trackPixels > 0 && sourcePixels > trackPixels;
     const shouldProbeOriginal =
+      !options.skipOriginalProbe &&
       Boolean(media.videoUri) &&
       (settings.videoQuality === 'original' || settings.videoQuality === 'highest');
 
