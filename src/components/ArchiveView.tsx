@@ -179,15 +179,13 @@ export function ArchiveView({
                       </span>
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
-                      {!item.filePresent &&
-                      item.remotePaths &&
-                      item.remotePaths.length > 0 ? (
+                      {item.remotePaths && item.remotePaths.length > 0 ? (
                         <span
                           title={item.remotePaths[0]}
                           className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400"
                         >
                           <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>云端已存</span>
+                          <span>{item.filePresent ? 'Google Drive' : '云端已存'}</span>
                         </span>
                       ) : (
                         <button

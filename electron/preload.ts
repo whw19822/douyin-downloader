@@ -15,8 +15,8 @@ const desktopBridge = {
     ipcRenderer.invoke('desktop:get-info'),
   openDownloadsFolder: (customPath?: string): Promise<{ ok: boolean; path: string }> =>
     ipcRenderer.invoke('desktop:open-downloads', customPath),
-  selectDownloadDirectory: (): Promise<string | null> =>
-    ipcRenderer.invoke('desktop:select-directory'),
+  selectDownloadDirectory: (defaultPath?: string): Promise<string | null> =>
+    ipcRenderer.invoke('desktop:select-directory', defaultPath),
 };
 
 contextBridge.exposeInMainWorld('douyinDesktop', desktopBridge);

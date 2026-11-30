@@ -30,9 +30,11 @@ import {
   type DownloadedFileRecord,
 } from './mediaDownloader';
 import {
-  normalizeRcloneDestination,
-  uploadFilesToRclone,
-} from './rcloneUploader';
+  formatGb,
+  resolveGdriveTargetDir,
+  transferStagedFilesToGdriveDesktop,
+  waitForSufficientDiskSpace,
+} from './gdriveDesktop';
 import { PersistenceStore, resolveDefaultDataDir } from './persistence';
 
 const MAX_PERSISTED_JOBS = 200;
@@ -90,15 +92,21 @@ function normalizeSettings(
     endDate: typeof merged.endDate === 'string' ? merged.endDate : '',
     cookieString: typeof merged.cookieString === 'string' ? merged.cookieString : '',
     proxyUrl: typeof merged.proxyUrl === 'string' ? merged.proxyUrl : '',
-    storageTarget: merged.storageTarget === 'rclone' ? 'rclone' : 'local',
-    rcloneBinaryPath:
-      typeof merged.rcloneBinaryPath === 'string' ? merged.rcloneBinaryPath.trim() : '',
-    rcloneRemote:
-      typeof merged.rcloneRemote === 'string' ? merged.rcloneRemote.trim() : '',
-    rcloneDeleteLocalAfterUpload:
-      typeof merged.rcloneDeleteLocalAfterUpload === 'boolean'
-        ? merged.rcloneDeleteLocalAfterUpload
-        : base.rcloneDeleteLocalAfterUpload,
+    storageTarget:
+      merged.storageTarget === 'gdrive_desktop' ? 'gdrive_desktop' : 'local',
+    gdriveMountPath:
+      typeof merged.gdriveMountPath === 'string' ? merged.gdriveMountPath.trim() : '',
+    gdriveSubfolder:
+      typeof merged.gdriveSubfolder === 'string'
+        ? merged.gdriveSubfolder.trim()
+        : base.gdriveSubfolder,
+    minFreeDiskGb: Math.min(
+      200,
+      Math.max(
+        0,
+        Math.round(toFiniteNumber(merged.minFreeDiskGb, base.minFreeDiskGb) * 10) / 10,
+      ),
+    ),
     flattenLikesToSingleFolder:
       typeof merged.flattenLikesToSingleFolder === 'boolean'
         ? merged.flattenLikesToSingleFolder
@@ -559,10 +567,20 @@ export class BatchJobStore {
         ? this.updateSettings(overrideSettings)
         : this.getSettings();
 
-    if (merged.storageTarget === 'rclone') {
-      const check = normalizeRcloneDestination(merged.rcloneRemote);
-      if (!check.valid) {
-        throw new Error(check.error || '请先配置有效的 rclone 云盘目标路径（例如 gdrive:DouyinBackup）');
+    if (merged.storageTarget === 'gdrive_desktop') {
+      const check = resolveGdriveTargetDir(
+        merged.gdriveMountPath,
+        merged.gdriveSubfolder,
+      );
+      if (!check.valid || !check.mountPath) {
+        throw new Error(
+          check.error || '请先选择有效的 Google Drive 桌面版挂载目录',
+        );
+      }
+      if (!fs.existsSync(check.mountPath)) {
+        throw new Error(
+          `未找到 Google Drive 挂载目录：${check.mountPath}。请确认 Google Drive 桌面版已启动并登录。`,
+        );
       }
     }
 
@@ -594,7 +612,8 @@ export class BatchJobStore {
         incremental: merged.incremental,
         redownloadMissingFiles: merged.redownloadMissingFiles,
         fileExistsOnDisk:
-          hasFileOnDisk || (merged.storageTarget === 'rclone' && hasCloudBackup),
+          hasFileOnDisk ||
+          (merged.storageTarget === 'gdrive_desktop' && hasCloudBackup),
       });
 
       const filename = renderNamingTemplate(merged.filenameTemplate, {
@@ -642,12 +661,12 @@ export class BatchJobStore {
         retries: 0,
         message: skip
           ? hasFileOnDisk
-            ? '增量去重命中，本地文件已完整存在'
+            ? '增量去重命中，文件已完整存在'
             : hasCloudBackup
-              ? '增量去重命中，已上传至云盘档案（自动跳过）'
+              ? '增量去重命中，已存入 Google Drive 档案（自动跳过）'
               : '增量去重命中，已存档案自动跳过（本地文件缺失）'
-          : merged.storageTarget === 'rclone'
-            ? '等待并发队列下载并上传至云盘'
+          : merged.storageTarget === 'gdrive_desktop'
+            ? '等待并发队列下载并写入 Google Drive（流式上传）'
             : '等待并发队列下载媒体文件',
         upstreamStatus: 'live',
         mediaUrl: work.videoUrl,
@@ -808,15 +827,35 @@ export class BatchJobStore {
     const maxAttempts = Math.max(1, settings.retryTimes + 1);
     let lastError = '下载失败';
 
-    const useRclone = settings.storageTarget === 'rclone';
-    const useTempStaging = useRclone && settings.rcloneDeleteLocalAfterUpload;
+    const useGdriveDesktop = settings.storageTarget === 'gdrive_desktop';
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (signal.aborted || this.cancelledJobs.has(job.jobId)) return;
-      const tempStagingDir = useTempStaging
+
+      if (settings.minFreeDiskGb > 0) {
+        const diskProbePath = useGdriveDesktop
+          ? os.homedir()
+          : path.isAbsolute(settings.downloadPath)
+            ? settings.downloadPath
+            : process.cwd();
+        await waitForSufficientDiskSpace({
+          minFreeDiskGb: settings.minFreeDiskGb,
+          probePath: diskProbePath,
+          signal,
+          onWaiting: (freeBytes, requiredBytes) => {
+            item.message = useGdriveDesktop
+              ? `本地剩余空间仅 ${formatGb(freeBytes)} GB（低于保护阈值 ${formatGb(requiredBytes)} GB），暂停下载等待 Google Drive 同步释放空间...`
+              : `磁盘剩余空间仅 ${formatGb(freeBytes)} GB（低于保护阈值 ${formatGb(requiredBytes)} GB），暂停下载等待空间释放...`;
+            item.updatedAt = new Date().toISOString();
+            this.refreshJobSummary(job);
+          },
+        });
+      }
+
+      const tempStagingDir = useGdriveDesktop
         ? path.join(
             os.tmpdir(),
-            'douyin-rclone-stage',
+            'douyin-gdrive-stage',
             job.jobId,
             `${item.itemId}-a${attempt}`,
           )
@@ -852,7 +891,9 @@ export class BatchJobStore {
             rootDirOverride: tempStagingDir,
             mode: item.mode,
             onProgress: (percent, message) => {
-              item.progress = useRclone ? Math.min(89, Math.round(percent * 0.89)) : percent;
+              item.progress = useGdriveDesktop
+                ? Math.min(90, Math.round(percent * 0.9))
+                : percent;
               item.message = message;
               item.updatedAt = new Date().toISOString();
               this.refreshJobSummary(job);
@@ -860,15 +901,13 @@ export class BatchJobStore {
           },
         );
 
+        let finalFiles = result.files;
         let remotePaths: string[] | undefined;
-        let localRetained = true;
 
-        if (useRclone) {
-          const uploadRes = await uploadFilesToRclone(result.files, {
-            remoteBase: settings.rcloneRemote,
-            deleteLocalAfterUpload: settings.rcloneDeleteLocalAfterUpload,
-            customBinaryPath: settings.rcloneBinaryPath,
-            proxyUrl: settings.proxyUrl,
+        if (useGdriveDesktop) {
+          const transferRes = await transferStagedFilesToGdriveDesktop(result.files, {
+            mountPath: settings.gdriveMountPath,
+            subfolder: settings.gdriveSubfolder,
             stagingRootToClean: tempStagingDir,
             signal,
             onProgress: (percent, message) => {
@@ -878,26 +917,19 @@ export class BatchJobStore {
               this.refreshJobSummary(job);
             },
           });
-          remotePaths = uploadRes.remotePaths;
-          localRetained = !settings.rcloneDeleteLocalAfterUpload;
+          finalFiles = transferRes.transferredFiles;
+          remotePaths = transferRes.remotePaths;
         }
 
-        if (localRetained) {
-          this.itemDiskFiles.set(`${job.jobId}:${item.itemId}`, result.files);
-          this.archiveDiskFiles.set(item.awemeId, result.files);
-        } else {
-          this.itemDiskFiles.delete(`${job.jobId}:${item.itemId}`);
-          this.archiveDiskFiles.delete(item.awemeId);
-        }
+        this.itemDiskFiles.set(`${job.jobId}:${item.itemId}`, finalFiles);
+        this.archiveDiskFiles.set(item.awemeId, finalFiles);
 
-        const savedMeta = localRetained
-          ? result.files.map((f) => ({
-              kind: f.kind,
-              filename: f.filename,
-              relativePath: f.relativePath,
-              sizeBytes: f.sizeBytes,
-            }))
-          : [];
+        const savedMeta = finalFiles.map((f) => ({
+          kind: f.kind,
+          filename: f.filename,
+          relativePath: f.relativePath,
+          sizeBytes: f.sizeBytes,
+        }));
 
         const relOutputDir = path.relative(process.cwd(), result.outputDir);
         const displayOutputDir =
@@ -905,17 +937,17 @@ export class BatchJobStore {
             ? relOutputDir
             : result.outputDir;
 
+        const gdriveDisplaySub = settings.gdriveSubfolder.trim() || '我的云端硬盘';
+
         item.sizeBytes = result.totalBytes;
         item.savedFiles = savedMeta;
         item.remotePaths = remotePaths;
-        item.downloadReady = localRetained && result.files.length > 0;
+        item.downloadReady = finalFiles.length > 0;
         item.status = 'success';
         item.progress = 100;
-        item.message = useRclone
-          ? localRetained
-            ? `已上传 ${remotePaths?.length || result.files.length} 个文件至 ${settings.rcloneRemote}（保留本地副本）`
-            : `已上传 ${remotePaths?.length || result.files.length} 个文件至 ${settings.rcloneRemote}（已清理本地缓存）`
-          : `已真实下载 ${result.files.length} 个文件至 ${displayOutputDir}`;
+        item.message = useGdriveDesktop
+          ? `已写入 ${finalFiles.length} 个文件至 Google Drive（${gdriveDisplaySub}，后台自动流式上传）`
+          : `已真实下载 ${finalFiles.length} 个文件至 ${displayOutputDir}`;
         item.updatedAt = new Date().toISOString();
 
         this.archive.set(item.awemeId, {
@@ -935,7 +967,7 @@ export class BatchJobStore {
           artifacts: item.artifacts,
           savedFiles: savedMeta,
           remotePaths,
-          filePresent: localRetained,
+          filePresent: true,
         });
 
         this.refreshJobSummary(job);

@@ -131,55 +131,54 @@ export function updatePreferencesApi(preferences: Partial<UiPreferences>) {
   });
 }
 
-export interface RcloneRemoteInfo {
-  name: string;
-  type: string;
+export interface GoogleDriveMountInfo {
+  account: string;
+  mountPath: string;
+  rootPath: string;
+  driveFolderName: string;
 }
 
-export interface RcloneStatusResponse {
-  installed: boolean;
-  binaryPath?: string;
-  version?: string;
-  remotes: RcloneRemoteInfo[];
-  error?: string;
+export interface DiskSpaceInfo {
+  path: string;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
 }
 
-export interface RcloneTestResponse {
+export interface GoogleDriveDesktopStatusResponse {
+  appInstalled: boolean;
+  cloudStorageDir: string;
+  mounts: GoogleDriveMountInfo[];
+  localDisk?: DiskSpaceInfo;
+  message?: string;
+}
+
+export interface GoogleDriveDesktopTestResponse {
   ok: boolean;
   message: string;
-  binaryPath?: string;
-  normalizedRemote?: string;
-  totalBytes?: number;
-  usedBytes?: number;
-  freeBytes?: number;
+  targetDir?: string;
+  localDisk?: DiskSpaceInfo;
 }
 
-export function getRcloneStatusApi(binaryPath?: string) {
-  const qs = binaryPath?.trim()
-    ? `?binaryPath=${encodeURIComponent(binaryPath.trim())}`
-    : '';
-  return requestJson<RcloneStatusResponse>(`/api/rclone/status${qs}`);
+export function getGdriveDesktopStatusApi() {
+  return requestJson<GoogleDriveDesktopStatusResponse>('/api/gdrive-desktop/status');
 }
 
-export async function testRcloneDestinationApi(payload: {
-  rcloneRemote: string;
-  rcloneBinaryPath?: string;
-  proxyUrl?: string;
-}): Promise<RcloneTestResponse> {
-  const res = await fetch('/api/rclone/test', {
+export async function testGdriveDesktopDestinationApi(payload: {
+  gdriveMountPath: string;
+  gdriveSubfolder?: string;
+}): Promise<GoogleDriveDesktopTestResponse> {
+  const res = await fetch('/api/gdrive-desktop/test', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json().catch(() => ({}))) as Partial<RcloneTestResponse>;
+  const data = (await res.json().catch(() => ({}))) as Partial<GoogleDriveDesktopTestResponse>;
   return {
     ok: Boolean(data.ok),
-    message: data.message || (res.ok ? '连接成功' : `测试失败 (${res.status})`),
-    binaryPath: data.binaryPath,
-    normalizedRemote: data.normalizedRemote,
-    totalBytes: data.totalBytes,
-    usedBytes: data.usedBytes,
-    freeBytes: data.freeBytes,
+    message: data.message || (res.ok ? '目录检测通过' : `检测失败 (${res.status})`),
+    targetDir: data.targetDir,
+    localDisk: data.localDisk,
   };
 }
 

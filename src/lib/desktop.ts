@@ -11,7 +11,7 @@ export interface DesktopBridge {
   openDownloadsFolder: (
     customPath?: string,
   ) => Promise<{ ok: boolean; path: string }>;
-  selectDownloadDirectory: () => Promise<string | null>;
+  selectDownloadDirectory: (defaultPath?: string) => Promise<string | null>;
 }
 
 declare global {

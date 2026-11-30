@@ -16,9 +16,9 @@ import {
 import { jobStore } from './server/jobStore';
 import { isAllowedMediaHost, streamFilesAsZip } from './server/mediaDownloader';
 import {
-  inspectRcloneStatus,
-  testRcloneDestination,
-} from './server/rcloneUploader';
+  detectGoogleDriveDesktopStatus,
+  testGdriveDesktopDestination,
+} from './server/gdriveDesktop';
 import type {
   BatchSettings,
   DiscoveredWork,
@@ -404,32 +404,22 @@ export async function createAndStartServer(
     res.json({ preferences: updated });
   });
 
-  app.get('/api/rclone/status', async (req, res) => {
-    const settings = jobStore.getSettings();
-    const customPath =
-      typeof req.query.binaryPath === 'string' && req.query.binaryPath.trim()
-        ? req.query.binaryPath.trim()
-        : settings.rcloneBinaryPath;
-    const status = await inspectRcloneStatus(customPath);
+  app.get('/api/gdrive-desktop/status', (_req, res) => {
+    const status = detectGoogleDriveDesktopStatus();
     res.json(status);
   });
 
-  app.post('/api/rclone/test', async (req, res) => {
+  app.post('/api/gdrive-desktop/test', async (req, res) => {
     const settings = jobStore.getSettings();
-    const remote =
-      typeof req.body?.rcloneRemote === 'string'
-        ? req.body.rcloneRemote
-        : settings.rcloneRemote;
-    const binaryPath =
-      typeof req.body?.rcloneBinaryPath === 'string'
-        ? req.body.rcloneBinaryPath
-        : settings.rcloneBinaryPath;
-    const proxyUrl =
-      typeof req.body?.proxyUrl === 'string' ? req.body.proxyUrl : settings.proxyUrl;
-    const result = await testRcloneDestination(remote, {
-      customBinaryPath: binaryPath,
-      proxyUrl,
-    });
+    const mountPath =
+      typeof req.body?.gdriveMountPath === 'string'
+        ? req.body.gdriveMountPath
+        : settings.gdriveMountPath;
+    const subfolder =
+      typeof req.body?.gdriveSubfolder === 'string'
+        ? req.body.gdriveSubfolder
+        : settings.gdriveSubfolder;
+    const result = await testGdriveDesktopDestination(mountPath, subfolder);
     res.status(result.ok ? 200 : 400).json(result);
   });
 

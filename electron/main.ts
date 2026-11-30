@@ -343,10 +343,17 @@ function registerIpcHandlers(): void {
     return { ok: !errMsg, path: target };
   });
 
-  ipcMain.handle('desktop:select-directory', async () => {
+  ipcMain.handle('desktop:select-directory', async (_event, defaultPath?: string) => {
+    const startDir =
+      typeof defaultPath === 'string' &&
+      path.isAbsolute(defaultPath) &&
+      !defaultPath.includes('..') &&
+      fs.existsSync(defaultPath)
+        ? defaultPath
+        : getEffectiveDownloadDir();
     const result = await dialog.showOpenDialog({
-      title: '选择抖音媒体默认保存目录',
-      defaultPath: getEffectiveDownloadDir(),
+      title: '选择保存目录',
+      defaultPath: startDir,
       properties: ['openDirectory', 'createDirectory'],
     });
     if (result.canceled || result.filePaths.length === 0) {

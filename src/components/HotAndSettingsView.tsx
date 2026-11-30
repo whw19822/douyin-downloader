@@ -425,66 +425,93 @@ export function HotAndSettingsView({
           <div className="space-y-3 border-t border-slate-200 dark:border-slate-800 pt-4">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Google Drive / rclone 云盘直传配置
+                Google Drive 桌面版直写与磁盘余量保护
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                {draft.storageTarget === 'rclone' ? '已启用云盘直传' : '当前为本地保存'}
+                {draft.storageTarget === 'gdrive_desktop'
+                  ? '已启用 Google Drive 桌面版'
+                  : '当前为本地保存'}
               </span>
+            </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="settings-gdrive-mount"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Google Drive 挂载目录
+                </label>
+                {desktop && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const chosen = await desktop.selectDownloadDirectory(
+                        draft.gdriveMountPath.trim() || undefined,
+                      );
+                      if (chosen) {
+                        setDraft({ ...draft, gdriveMountPath: chosen });
+                      }
+                    }}
+                    className="text-[11px] text-rose-600 hover:text-rose-700 dark:text-rose-400 font-medium"
+                  >
+                    选择目录
+                  </button>
+                )}
+              </div>
+              <input
+                id="settings-gdrive-mount"
+                type="text"
+                placeholder="/Users/你的用户名/Library/CloudStorage/GoogleDrive-xxx/我的云端硬盘"
+                value={draft.gdriveMountPath}
+                onChange={(e) =>
+                  setDraft({ ...draft, gdriveMountPath: e.target.value })
+                }
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+              />
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label
-                  htmlFor="settings-rclone-remote"
+                  htmlFor="settings-gdrive-subfolder"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  rclone 云盘目标路径
+                  云盘内目标子文件夹
                 </label>
                 <input
-                  id="settings-rclone-remote"
+                  id="settings-gdrive-subfolder"
                   type="text"
-                  placeholder="gdrive:DouyinBackup"
-                  value={draft.rcloneRemote}
+                  placeholder="DouyinBackup"
+                  value={draft.gdriveSubfolder}
                   onChange={(e) =>
-                    setDraft({ ...draft, rcloneRemote: e.target.value })
+                    setDraft({ ...draft, gdriveSubfolder: e.target.value })
                   }
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
               </div>
               <div className="space-y-1.5">
                 <label
-                  htmlFor="settings-rclone-bin"
+                  htmlFor="settings-min-free-disk"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  rclone 可执行文件路径（留空自动检测）
+                  本地剩余空间保护阈值（GB，0 = 关闭）
                 </label>
                 <input
-                  id="settings-rclone-bin"
-                  type="text"
-                  placeholder="/opt/homebrew/bin/rclone"
-                  value={draft.rcloneBinaryPath}
+                  id="settings-min-free-disk"
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={1}
+                  value={draft.minFreeDiskGb}
                   onChange={(e) =>
-                    setDraft({ ...draft, rcloneBinaryPath: e.target.value })
+                    setDraft({
+                      ...draft,
+                      minFreeDiskGb: Math.max(0, Number(e.target.value) || 0),
+                    })
                   }
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
                 />
               </div>
             </div>
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span className="text-xs text-slate-700 dark:text-slate-300">
-                云盘上传成功后自动删除本地临时文件（节省磁盘空间）
-              </span>
-              <input
-                type="checkbox"
-                checked={draft.rcloneDeleteLocalAfterUpload}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    rcloneDeleteLocalAfterUpload: e.target.checked,
-                  })
-                }
-                className="w-4 h-4 rounded accent-rose-600 shrink-0"
-              />
-            </label>
           </div>
 
           <div className="space-y-1.5">

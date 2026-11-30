@@ -23,7 +23,7 @@ export type VideoQuality =
 
 export type AuthorDirMode = 'nickname' | 'sec_uid' | 'nickname_uid';
 
-export type StorageTarget = 'local' | 'rclone';
+export type StorageTarget = 'local' | 'gdrive_desktop';
 
 export interface ParsedLink {
   id: string;
@@ -89,9 +89,9 @@ export interface BatchSettings {
   cookieString: string;
   proxyUrl: string;
   storageTarget: StorageTarget;
-  rcloneBinaryPath: string;
-  rcloneRemote: string;
-  rcloneDeleteLocalAfterUpload: boolean;
+  gdriveMountPath: string;
+  gdriveSubfolder: string;
+  minFreeDiskGb: number;
 }
 
 export type JobStatus =
@@ -242,7 +242,7 @@ export const DEFAULT_BATCH_SETTINGS: BatchSettings = {
   cookieString: '',
   proxyUrl: '',
   storageTarget: 'local',
-  rcloneBinaryPath: '',
-  rcloneRemote: '',
-  rcloneDeleteLocalAfterUpload: true,
+  gdriveMountPath: '',
+  gdriveSubfolder: 'DouyinBackup',
+  minFreeDiskGb: 5,
 };
