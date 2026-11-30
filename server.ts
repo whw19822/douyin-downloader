@@ -13,7 +13,7 @@ import {
   setCustomCdpSessionFactory,
   type CdpSessionFactory,
 } from './server/douyinScraper';
-import { jobStore } from './server/jobStore';
+import { jobStore, serializeJobForClient } from './server/jobStore';
 import { isAllowedMediaHost, streamFilesAsZip } from './server/mediaDownloader';
 import {
   detectGoogleDriveDesktopStatus,
@@ -118,7 +118,7 @@ export async function createAndStartServer(
   });
 
   app.get('/api/discover/:sessionId', (req, res) => {
-    const session = jobStore.getDiscoverySession(req.params.sessionId);
+    const session = jobStore.consumeDiscoverySession(req.params.sessionId);
     if (!session) {
       res.status(404).json({ error: '未找到对应的解析会话' });
       return;
@@ -158,11 +158,11 @@ export async function createAndStartServer(
   });
 
   app.get('/api/jobs', (_req, res) => {
-    res.json({ jobs: jobStore.listJobs() });
+    res.json({ jobs: jobStore.listJobsForClient() });
   });
 
   app.get('/api/jobs/:jobId', (req, res) => {
-    const job = jobStore.getJob(req.params.jobId);
+    const job = jobStore.getJobForClient(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: '未找到指定任务' });
       return;
@@ -217,7 +217,7 @@ export async function createAndStartServer(
         { discoveryId: discoveryId || undefined, selectedAwemeIds, urls, works },
         settings,
       );
-      res.status(201).json({ job });
+      res.status(201).json({ job: serializeJobForClient(job) });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : '创建批量下载任务失败',
@@ -231,7 +231,25 @@ export async function createAndStartServer(
       res.status(404).json({ error: '未找到指定任务' });
       return;
     }
-    res.json({ job });
+    res.json({ job: serializeJobForClient(job) });
+  });
+
+  app.post('/api/jobs/:jobId/items/:itemId/cancel', (req, res) => {
+    const job = jobStore.cancelJobItem(req.params.jobId, req.params.itemId);
+    if (!job) {
+      res.status(404).json({ error: '未找到指定任务或作品' });
+      return;
+    }
+    res.json({ job: serializeJobForClient(job) });
+  });
+
+  app.post('/api/jobs/:jobId/items/:itemId/download', (req, res) => {
+    const job = jobStore.downloadSingleJobItem(req.params.jobId, req.params.itemId);
+    if (!job) {
+      res.status(404).json({ error: '未找到指定任务或作品' });
+      return;
+    }
+    res.json({ job: serializeJobForClient(job) });
   });
 
   app.post('/api/jobs/:jobId/retry', (req, res) => {
@@ -240,7 +258,7 @@ export async function createAndStartServer(
       res.status(404).json({ error: '未找到指定任务' });
       return;
     }
-    res.json({ job });
+    res.json({ job: serializeJobForClient(job) });
   });
 
   app.delete('/api/jobs/:jobId', (req, res) => {

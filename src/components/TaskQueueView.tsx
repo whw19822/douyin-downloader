@@ -10,6 +10,7 @@ import {
   Search,
   Square,
   Trash2,
+  X,
 } from 'lucide-react';
 import { formatBytes } from '../lib/batchRules';
 import type { BatchJob, JobItemStatus, JobStatus } from '../lib/types';
@@ -18,6 +19,8 @@ interface TaskQueueViewProps {
   jobs: BatchJob[];
   loading: boolean;
   onCancelJob: (jobId: string) => Promise<void>;
+  onCancelJobItem: (jobId: string, itemId: string) => Promise<void>;
+  onDownloadJobItem: (jobId: string, itemId: string) => Promise<void>;
   onRetryJob: (jobId: string) => Promise<void>;
   onDeleteJob: (jobId: string) => Promise<void>;
   onGoToBatch: () => void;
@@ -25,6 +28,7 @@ interface TaskQueueViewProps {
 }
 
 type FilterStatus = 'all' | 'active' | 'success' | 'attention';
+type JobItemFilter = 'all' | 'running' | 'oversized' | 'attention';
 
 const JOB_STATUS_META: Record<JobStatus, { label: string; color: string }> = {
   pending: { label: '排队中', color: 'text-slate-600 dark:text-slate-400' },
@@ -48,6 +52,8 @@ export function TaskQueueView({
   jobs,
   loading,
   onCancelJob,
+  onCancelJobItem,
+  onDownloadJobItem,
   onRetryJob,
   onDeleteJob,
   onGoToBatch,
@@ -57,6 +63,7 @@ export function TaskQueueView({
   const [query, setQuery] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [visibleItemLimits, setVisibleItemLimits] = useState<Record<string, number>>({});
+  const [itemFilters, setItemFilters] = useState<Record<string, JobItemFilter>>({});
 
   const toggleExpanded = (jobId: string) => {
     setExpandedIds((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
@@ -377,16 +384,73 @@ export function TaskQueueView({
 
                 {expanded && job.items.length > 0 && (() => {
                   const limit = visibleItemLimits[job.jobId] ?? 100;
+                  const itemFilter = itemFilters[job.jobId] ?? 'all';
+                  const oversizedCount = job.items.filter(
+                    (i) => i.status === 'skipped' && i.skippedReason === 'oversized',
+                  ).length;
+                  const attentionCount = job.items.filter(
+                    (i) => i.status === 'failed' || i.status === 'cancelled',
+                  ).length;
+                  const runningCount = job.items.filter(
+                    (i) => i.status === 'running',
+                  ).length;
+
+                  const filteredJobItems =
+                    itemFilter === 'oversized'
+                      ? job.items.filter(
+                          (i) => i.status === 'skipped' && i.skippedReason === 'oversized',
+                        )
+                      : itemFilter === 'attention'
+                        ? job.items.filter(
+                            (i) => i.status === 'failed' || i.status === 'cancelled',
+                          )
+                        : itemFilter === 'running'
+                          ? job.items.filter((i) => i.status === 'running')
+                          : job.items;
+
                   const orderedItems =
-                    job.items.length > limit
+                    itemFilter === 'all' && filteredJobItems.length > limit
                       ? [
-                          ...job.items.filter((i) => i.status === 'running'),
-                          ...job.items.filter((i) => i.status !== 'running'),
+                          ...filteredJobItems.filter((i) => i.status === 'running'),
+                          ...filteredJobItems.filter((i) => i.status !== 'running'),
                         ]
-                      : job.items;
+                      : filteredJobItems;
                   const visibleItems = orderedItems.slice(0, limit);
                   return (
                   <div className="border-t border-slate-200 dark:border-slate-800 overflow-x-auto">
+                    {(oversizedCount > 0 || attentionCount > 0 || job.items.length > 50) && (
+                      <div className="flex flex-wrap items-center gap-1.5 px-5 py-2 bg-slate-50/70 dark:bg-[#0D121D] border-b border-slate-200 dark:border-slate-800 text-xs">
+                        {(
+                          [
+                            ['all', `全部 (${job.items.length})`],
+                            ...(runningCount > 0
+                              ? ([['running', `下载中 (${runningCount})`]] as const)
+                              : []),
+                            ...(oversizedCount > 0
+                              ? ([['oversized', `超大跳过 (${oversizedCount})`]] as const)
+                              : []),
+                            ...(attentionCount > 0
+                              ? ([['attention', `失败/取消 (${attentionCount})`]] as const)
+                              : []),
+                          ] as ReadonlyArray<readonly [JobItemFilter, string]>
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() =>
+                              setItemFilters((prev) => ({ ...prev, [job.jobId]: key }))
+                            }
+                            className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                              itemFilter === key
+                                ? 'bg-slate-900 text-white dark:bg-rose-600 dark:text-white'
+                                : 'bg-white dark:bg-[#111622] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-slate-50/80 dark:bg-[#0D121D] border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
@@ -399,7 +463,20 @@ export function TaskQueueView({
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
                         {visibleItems.map((item) => {
-                          const itemMeta = ITEM_STATUS_META[item.status];
+                          const itemMeta =
+                            item.status === 'skipped' && item.skippedReason === 'oversized'
+                              ? {
+                                  label: '超大跳过',
+                                  color: 'text-amber-700 dark:text-amber-400',
+                                }
+                              : ITEM_STATUS_META[item.status];
+                          const galleryCount =
+                            item.imageCount ?? item.imageUrls?.length ?? 0;
+                          const canSingleDownload =
+                            (item.status === 'skipped' &&
+                              item.skippedReason === 'oversized') ||
+                            item.status === 'failed' ||
+                            item.status === 'cancelled';
                           return (
                             <tr
                               key={item.itemId}
@@ -420,7 +497,7 @@ export function TaskQueueView({
                                 <span className="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
                                 <span className="text-slate-500 dark:text-slate-400">
                                   {item.type === 'gallery'
-                                    ? `图文(${item.imageUrls?.length || 0}图)`
+                                    ? `图文(${galleryCount}图)`
                                     : '视频'}
                                 </span>
                               </td>
@@ -432,7 +509,10 @@ export function TaskQueueView({
                                   {itemMeta.label}
                                   {item.retries > 0 && `（已重试 ${item.retries} 次）`}
                                 </div>
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                <div
+                                  title={item.message}
+                                  className="text-[11px] text-slate-500 dark:text-slate-400 truncate"
+                                >
                                   {item.message}
                                 </div>
                               </td>
@@ -446,8 +526,37 @@ export function TaskQueueView({
                                     <Download className="w-3 h-3" aria-hidden="true" />
                                     保存文件
                                   </a>
+                                ) : item.status === 'pending' || item.status === 'running' ? (
+                                  <div className="inline-flex items-center justify-end gap-2">
+                                    <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                      {item.progress}%
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void onCancelJobItem(job.jobId, item.itemId)
+                                      }
+                                      aria-label={`取消下载 ${item.title}`}
+                                      className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11px] font-medium text-slate-600 hover:text-red-600 dark:text-slate-300 dark:hover:text-red-400 border border-slate-200 dark:border-slate-700 hover:border-red-300 dark:hover:border-red-800 hover:bg-red-50/70 dark:hover:bg-red-950/30 transition-colors"
+                                    >
+                                      <X className="w-3 h-3" aria-hidden="true" />
+                                      取消
+                                    </button>
+                                  </div>
+                                ) : canSingleDownload ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void onDownloadJobItem(job.jobId, item.itemId)
+                                    }
+                                    aria-label={`单独下载 ${item.title}`}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/80 bg-rose-50/70 hover:bg-rose-100 dark:bg-rose-950/30 dark:hover:bg-rose-950/60 transition-colors"
+                                  >
+                                    <Download className="w-3 h-3" aria-hidden="true" />
+                                    单独下载
+                                  </button>
                                 ) : (
-                                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                                     {item.progress}%
                                   </span>
                                 )}
@@ -457,10 +566,10 @@ export function TaskQueueView({
                         })}
                       </tbody>
                     </table>
-                    {job.items.length > limit && (
+                    {filteredJobItems.length > limit && (
                       <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 bg-slate-50/90 dark:bg-[#0D121D] border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
                         <span className="tabular-nums">
-                          正在显示前 {visibleItems.length} / {job.items.length} 条（下载中条目自动置顶）
+                          正在显示前 {visibleItems.length} / {filteredJobItems.length} 条（下载中条目自动置顶）
                         </span>
                         <div className="flex items-center gap-2">
                           <button
@@ -480,7 +589,7 @@ export function TaskQueueView({
                             onClick={() =>
                               setVisibleItemLimits((prev) => ({
                                 ...prev,
-                                [job.jobId]: job.items.length,
+                                [job.jobId]: filteredJobItems.length,
                               }))
                             }
                             className="px-2.5 py-1 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"

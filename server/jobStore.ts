@@ -28,6 +28,7 @@ import {
 } from './douyinScraper';
 import {
   downloadAwemeMediaToDisk,
+  OversizedVideoError,
   type DownloadedFileRecord,
 } from './mediaDownloader';
 import {
@@ -38,8 +39,10 @@ import {
 } from './gdriveDesktop';
 import { PersistenceStore, resolveDefaultDataDir } from './persistence';
 
-const MAX_PERSISTED_JOBS = 200;
+const MAX_PERSISTED_JOBS = 50;
 const MAX_DRAFT_INPUT_LENGTH = 200_000;
+const STATE_PERSIST_DEBOUNCE_MS = 2_500;
+const SUMMARY_REFRESH_THROTTLE_MS = 400;
 const VALID_MODES = new Set<DownloadMode>([
   'post',
   'like',
@@ -106,6 +109,13 @@ function normalizeSettings(
       Math.max(
         0,
         Math.round(toFiniteNumber(merged.minFreeDiskGb, base.minFreeDiskGb) * 10) / 10,
+      ),
+    ),
+    maxVideoSizeMb: Math.min(
+      10240,
+      Math.max(
+        0,
+        Math.round(toFiniteNumber(merged.maxVideoSizeMb, base.maxVideoSizeMb)),
       ),
     ),
     flattenLikesToSingleFolder:
@@ -181,8 +191,34 @@ export interface DiscoverySessionState {
   updatedAt: string;
 }
 
-const MAX_DISCOVERY_CACHE_ENTRIES = 8;
-const MAX_DISCOVERY_SESSIONS = 16;
+const MAX_DISCOVERY_CACHE_ENTRIES = 2;
+const MAX_DISCOVERY_SESSIONS = 3;
+
+export function serializeJobForClient(job: BatchJob): BatchJob {
+  return {
+    ...job,
+    items: job.items.map((item) => {
+      const {
+        mediaUrl: _m,
+        videoUri: _v,
+        coverUrl: _c,
+        musicUrl: _mu,
+        avatarUrl: _a,
+        imageUrls,
+        ...lean
+      } = item;
+      void _m;
+      void _v;
+      void _c;
+      void _mu;
+      void _a;
+      return {
+        ...lean,
+        imageCount: item.imageCount ?? imageUrls?.length ?? 0,
+      };
+    }),
+  };
+}
 
 export class BatchJobStore {
   private settings: BatchSettings = {
@@ -196,9 +232,13 @@ export class BatchJobStore {
   private itemDiskFiles = new Map<string, DownloadedFileRecord[]>();
   private archiveDiskFiles = new Map<string, DownloadedFileRecord[]>();
   private jobAbortControllers = new Map<string, AbortController>();
+  private itemAbortControllers = new Map<string, AbortController>();
   private cancelledJobs = new Set<string>();
+  private cancelledItems = new Set<string>();
   private discoveryCache = new Map<string, DiscoveredWork[]>();
   private discoverySessions = new Map<string, DiscoverySessionState>();
+  private lastSummaryRefreshAt = new Map<string, number>();
+  private persistStateTimer: ReturnType<typeof setTimeout> | null = null;
   private persistence: PersistenceStore | null = null;
   private initialized = false;
 
@@ -225,6 +265,10 @@ export class BatchJobStore {
   }
 
   flush(): void {
+    if (this.persistStateTimer) {
+      clearTimeout(this.persistStateTimer);
+      this.persistStateTimer = null;
+    }
     if (!this.initialized || !this.persistence) return;
     this.persistSettingsNow();
     this.persistStateNow();
@@ -245,7 +289,9 @@ export class BatchJobStore {
     this.itemDiskFiles.clear();
     this.archiveDiskFiles.clear();
     this.jobAbortControllers.clear();
+    this.itemAbortControllers.clear();
     this.cancelledJobs.clear();
+    this.cancelledItems.clear();
 
     const envDefaults: BatchSettings = {
       ...DEFAULT_BATCH_SETTINGS,
@@ -377,7 +423,20 @@ export class BatchJobStore {
     this.persistence.saveSettings(this.settings, this.preferences);
   }
 
+  private schedulePersistState(): void {
+    if (!this.persistence || this.persistStateTimer) return;
+    this.persistStateTimer = setTimeout(() => {
+      this.persistStateTimer = null;
+      this.persistStateNow();
+    }, STATE_PERSIST_DEBOUNCE_MS);
+    this.persistStateTimer.unref?.();
+  }
+
   private persistStateNow(): void {
+    if (this.persistStateTimer) {
+      clearTimeout(this.persistStateTimer);
+      this.persistStateTimer = null;
+    }
     if (!this.persistence) return;
 
     const sortedJobs = Array.from(this.jobs.values())
@@ -441,9 +500,18 @@ export class BatchJobStore {
     );
   }
 
+  listJobsForClient(): BatchJob[] {
+    return this.listJobs().map(serializeJobForClient);
+  }
+
   getJob(jobId: string): BatchJob | undefined {
     this.ensureInitialized();
     return this.jobs.get(jobId);
+  }
+
+  getJobForClient(jobId: string): BatchJob | undefined {
+    const job = this.getJob(jobId);
+    return job ? serializeJobForClient(job) : undefined;
   }
 
   deleteJob(jobId: string): boolean {
@@ -452,7 +520,11 @@ export class BatchJobStore {
     const job = this.jobs.get(jobId);
     if (job) {
       for (const item of job.items) {
-        this.itemDiskFiles.delete(`${jobId}:${item.itemId}`);
+        const itemKey = `${jobId}:${item.itemId}`;
+        this.itemDiskFiles.delete(itemKey);
+        this.itemAbortControllers.get(itemKey)?.abort();
+        this.itemAbortControllers.delete(itemKey);
+        this.cancelledItems.delete(itemKey);
       }
     }
     const deleted = this.jobs.delete(jobId);
@@ -549,6 +621,19 @@ export class BatchJobStore {
 
   getDiscoverySession(sessionId: string): DiscoverySessionState | undefined {
     return this.discoverySessions.get(sessionId);
+  }
+
+  consumeDiscoverySession(sessionId: string): DiscoverySessionState | undefined {
+    const session = this.discoverySessions.get(sessionId);
+    if (!session) return undefined;
+    if (session.status === 'done' && session.result) {
+      const snapshot: DiscoverySessionState = { ...session };
+      // Release large works array reference from session map once delivered to client;
+      // discoveryCache retains the works for job creation.
+      session.result = undefined;
+      return snapshot;
+    }
+    return session;
   }
 
   startDiscoverySession(
@@ -801,13 +886,22 @@ export class BatchJobStore {
       const hasCloudBackup =
         Array.isArray(archived?.remotePaths) && archived!.remotePaths!.length > 0;
 
-      const skip = shouldSkipIncremental(work.awemeId, archivedIds, {
+      const skipIncremental = shouldSkipIncremental(work.awemeId, archivedIds, {
         incremental: merged.incremental,
         redownloadMissingFiles: merged.redownloadMissingFiles,
         fileExistsOnDisk:
           hasFileOnDisk ||
           (merged.storageTarget === 'gdrive_desktop' && hasCloudBackup),
       });
+
+      const maxVideoSizeBytes =
+        merged.maxVideoSizeMb > 0 ? merged.maxVideoSizeMb * 1048576 : 0;
+      const skipOversized =
+        !skipIncremental &&
+        maxVideoSizeBytes > 0 &&
+        work.type === 'video' &&
+        work.sizeBytes > maxVideoSizeBytes;
+      const skip = skipIncremental || skipOversized;
 
       const filename = renderNamingTemplate(merged.filenameTemplate, {
         id: work.awemeId,
@@ -830,7 +924,7 @@ export class BatchJobStore {
         mode: work.mode,
       });
 
-      if (skip && hasFileOnDisk && existingDiskFiles.length > 0) {
+      if (skipIncremental && hasFileOnDisk && existingDiskFiles.length > 0) {
         this.itemDiskFiles.set(`${jobId}:${jobId}-${idx + 1}`, existingDiskFiles);
       }
 
@@ -850,17 +944,24 @@ export class BatchJobStore {
         filename,
         folderName,
         status: skip ? 'skipped' : 'pending',
+        skippedReason: skipIncremental
+          ? 'incremental'
+          : skipOversized
+            ? 'oversized'
+            : undefined,
         progress: skip ? 100 : 0,
         retries: 0,
-        message: skip
-          ? hasFileOnDisk
-            ? '增量去重命中，文件已完整存在'
-            : hasCloudBackup
-              ? '增量去重命中，已存入 Google Drive 档案（自动跳过）'
-              : '增量去重命中，已存档案自动跳过（本地文件缺失）'
-          : merged.storageTarget === 'gdrive_desktop'
-            ? '等待并发队列下载并写入 Google Drive（流式上传）'
-            : '等待并发队列下载媒体文件',
+        message: skipOversized
+          ? `视频体积 ${(work.sizeBytes / 1048576).toFixed(1)} MB 超过阈值 ${merged.maxVideoSizeMb} MB，已自动跳过（可点右侧单独下载）`
+          : skipIncremental
+            ? hasFileOnDisk
+              ? '增量去重命中，文件已完整存在'
+              : hasCloudBackup
+                ? '增量去重命中，已存入 Google Drive 档案（自动跳过）'
+                : '增量去重命中，已存档案自动跳过（本地文件缺失）'
+            : merged.storageTarget === 'gdrive_desktop'
+              ? '等待并发队列下载并写入 Google Drive（流式上传）'
+              : '等待并发队列下载媒体文件',
         upstreamStatus: 'live',
         mediaUrl: work.videoUrl,
         videoUri: work.videoUri,
@@ -870,12 +971,13 @@ export class BatchJobStore {
         sourceWidth: work.sourceWidth,
         sourceHeight: work.sourceHeight,
         imageUrls: work.imageUrls,
+        imageCount: work.imageUrls?.length || 0,
         coverUrl: work.coverUrl,
         musicUrl: work.musicUrl,
         avatarUrl: work.avatarUrl,
         artifacts: buildArtifactLabels(work, merged),
         savedFiles:
-          skip && hasFileOnDisk
+          skipIncremental && hasFileOnDisk
             ? existingDiskFiles.map((f) => ({
                 kind: f.kind,
                 filename: f.filename,
@@ -883,8 +985,8 @@ export class BatchJobStore {
                 sizeBytes: f.sizeBytes,
               }))
             : [],
-        remotePaths: skip && hasCloudBackup ? archived?.remotePaths : undefined,
-        downloadReady: skip && hasFileOnDisk,
+        remotePaths: skipIncremental && hasCloudBackup ? archived?.remotePaths : undefined,
+        downloadReady: skipIncremental && hasFileOnDisk,
         updatedAt: now,
       };
     });
@@ -935,6 +1037,10 @@ export class BatchJobStore {
 
   private refreshJobSummary(job: BatchJob) {
     const summary = summarizeJobItems(job.items);
+    let downloadableCount = 0;
+    for (const item of job.items) {
+      if (item.downloadReady) downloadableCount += 1;
+    }
     job.total = summary.total;
     job.success = summary.success;
     job.skipped = summary.skipped;
@@ -942,7 +1048,16 @@ export class BatchJobStore {
     job.pending = summary.pending;
     job.running = summary.running;
     job.progressPercent = summary.progressPercent;
-    job.downloadableCount = job.items.filter((i) => i.downloadReady).length;
+    job.downloadableCount = downloadableCount;
+    this.lastSummaryRefreshAt.set(job.jobId, Date.now());
+  }
+
+  private refreshJobSummaryThrottled(job: BatchJob) {
+    const now = Date.now();
+    const last = this.lastSummaryRefreshAt.get(job.jobId) || 0;
+    if (now - last >= SUMMARY_REFRESH_THROTTLE_MS) {
+      this.refreshJobSummary(job);
+    }
   }
 
   private async runJobWorkerPool(jobId: string, settings: BatchSettings) {
@@ -967,6 +1082,10 @@ export class BatchJobStore {
         }
         const item = pendingItems[cursor];
         cursor += 1;
+        const itemKey = `${jobId}:${item.itemId}`;
+        if (item.status !== 'pending' || this.cancelledItems.has(itemKey)) {
+          continue;
+        }
         await this.downloadSingleItem(job, item, settings, controller.signal);
       }
     };
@@ -999,6 +1118,8 @@ export class BatchJobStore {
       job.status = 'success';
     } else if (job.success > 0 || job.skipped > 0) {
       job.status = 'partial';
+    } else if (job.items.every((i) => i.status === 'cancelled')) {
+      job.status = 'cancelled';
     } else {
       job.status = 'failed';
     }
@@ -1009,184 +1130,401 @@ export class BatchJobStore {
     job: BatchJob,
     item: JobItem,
     settings: BatchSettings,
-    signal: AbortSignal,
+    jobSignal: AbortSignal,
+    options?: { ignoreSizeLimit?: boolean },
   ) {
-    item.status = 'running';
-    item.progress = 5;
-    item.message = '正在建立抖音 CDN 连接...';
-    item.updatedAt = new Date().toISOString();
-    this.refreshJobSummary(job);
+    const itemKey = `${job.jobId}:${item.itemId}`;
+    if (
+      jobSignal.aborted ||
+      this.cancelledJobs.has(job.jobId) ||
+      this.cancelledItems.has(itemKey) ||
+      item.status !== 'pending'
+    ) {
+      return;
+    }
 
-    const maxAttempts = Math.max(1, settings.retryTimes + 1);
-    let lastError = '下载失败';
+    const itemController = new AbortController();
+    const onJobAbort = () => itemController.abort();
+    jobSignal.addEventListener('abort', onJobAbort, { once: true });
+    this.itemAbortControllers.set(itemKey, itemController);
 
-    const useGdriveDesktop = settings.storageTarget === 'gdrive_desktop';
+    const isCancelled = () =>
+      this.cancelledJobs.has(job.jobId) ||
+      this.cancelledItems.has(itemKey) ||
+      itemController.signal.aborted;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (signal.aborted || this.cancelledJobs.has(job.jobId)) return;
+    const markItemCancelled = () => {
+      item.status = 'cancelled';
+      item.progress = 0;
+      item.downloadReady = false;
+      item.message = this.cancelledJobs.has(job.jobId)
+        ? '任务已手动取消'
+        : '已手动取消该作品';
+      item.updatedAt = new Date().toISOString();
+      this.refreshJobSummary(job);
+      this.schedulePersistState();
+    };
 
-      if (settings.minFreeDiskGb > 0) {
-        const diskProbePath = useGdriveDesktop
-          ? os.homedir()
-          : path.isAbsolute(settings.downloadPath)
-            ? settings.downloadPath
-            : process.cwd();
-        await waitForSufficientDiskSpace({
-          minFreeDiskGb: settings.minFreeDiskGb,
-          probePath: diskProbePath,
-          signal,
-          onWaiting: (freeBytes, requiredBytes) => {
-            item.message = useGdriveDesktop
-              ? `本地剩余空间仅 ${formatGb(freeBytes)} GB（低于保护阈值 ${formatGb(requiredBytes)} GB），暂停下载等待 Google Drive 同步释放空间...`
-              : `磁盘剩余空间仅 ${formatGb(freeBytes)} GB（低于保护阈值 ${formatGb(requiredBytes)} GB），暂停下载等待空间释放...`;
-            item.updatedAt = new Date().toISOString();
-            this.refreshJobSummary(job);
-          },
-        });
+    try {
+      const maxVideoSizeBytes =
+        !options?.ignoreSizeLimit && settings.maxVideoSizeMb > 0
+          ? settings.maxVideoSizeMb * 1048576
+          : 0;
+
+      if (
+        maxVideoSizeBytes > 0 &&
+        item.type === 'video' &&
+        item.sizeBytes > maxVideoSizeBytes
+      ) {
+        item.status = 'skipped';
+        item.skippedReason = 'oversized';
+        item.progress = 100;
+        item.downloadReady = false;
+        item.message = `视频体积 ${(item.sizeBytes / 1048576).toFixed(1)} MB 超过阈值 ${settings.maxVideoSizeMb} MB，已自动跳过（可点右侧单独下载）`;
+        item.updatedAt = new Date().toISOString();
+        this.refreshJobSummary(job);
+        this.schedulePersistState();
+        return;
       }
 
-      const tempStagingDir = useGdriveDesktop
-        ? path.join(
-            os.tmpdir(),
-            'douyin-gdrive-stage',
-            job.jobId,
-            `${item.itemId}-a${attempt}`,
-          )
-        : undefined;
-      try {
-        const result = await downloadAwemeMediaToDisk(
-          {
+      item.status = 'running';
+      item.skippedReason = undefined;
+      item.progress = 5;
+      item.message = '正在建立抖音 CDN 连接...';
+      item.updatedAt = new Date().toISOString();
+      this.refreshJobSummary(job);
+
+      const maxAttempts = Math.max(1, settings.retryTimes + 1);
+      let lastError = '下载失败';
+
+      const useGdriveDesktop = settings.storageTarget === 'gdrive_desktop';
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (isCancelled()) {
+          markItemCancelled();
+          return;
+        }
+
+        const tempStagingDir = useGdriveDesktop
+          ? path.join(
+              os.tmpdir(),
+              'douyin-gdrive-stage',
+              job.jobId,
+              `${item.itemId}-a${attempt}`,
+            )
+          : undefined;
+        try {
+          if (settings.minFreeDiskGb > 0) {
+            const diskProbePath = useGdriveDesktop
+              ? os.homedir()
+              : path.isAbsolute(settings.downloadPath)
+                ? settings.downloadPath
+                : process.cwd();
+            await waitForSufficientDiskSpace({
+              minFreeDiskGb: settings.minFreeDiskGb,
+              probePath: diskProbePath,
+              signal: itemController.signal,
+              onWaiting: (freeBytes, requiredBytes) => {
+                if (isCancelled()) return;
+                item.message = useGdriveDesktop
+                  ? `本地剩余空间仅 ${formatGb(freeBytes)} GB（低于保护阈值 ${formatGb(requiredBytes)} GB），暂停下载等待 Google Drive 同步释放空间...`
+                  : `磁盘剩余空间仅 ${formatGb(freeBytes)} GB（低于保护阈值 ${formatGb(requiredBytes)} GB），暂停下载等待空间释放...`;
+                item.updatedAt = new Date().toISOString();
+                this.refreshJobSummaryThrottled(job);
+              },
+            });
+          }
+
+          if (isCancelled()) {
+            markItemCancelled();
+            return;
+          }
+
+          const result = await downloadAwemeMediaToDisk(
+            {
+              awemeId: item.awemeId,
+              title: item.title,
+              author: item.author,
+              authorId: item.authorId,
+              publishDate: item.publishDate,
+              publishTs: 0,
+              mediaType: item.type,
+              videoUrl: item.mediaUrl,
+              videoUri: item.videoUri,
+              isNeedSetCookie: item.isNeedSetCookie,
+              width: item.width,
+              height: item.height,
+              sourceWidth: item.sourceWidth,
+              sourceHeight: item.sourceHeight,
+              imageUrls: item.imageUrls || [],
+              coverUrl: item.coverUrl,
+              musicUrl: item.musicUrl,
+              avatarUrl: item.avatarUrl,
+              sizeBytes: item.sizeBytes,
+            },
+            item.filename,
+            item.folderName,
+            settings,
+            {
+              signal: itemController.signal,
+              rootDirOverride: tempStagingDir,
+              mode: item.mode,
+              maxVideoSizeBytes: maxVideoSizeBytes || undefined,
+              onProgress: (percent, message) => {
+                if (isCancelled()) return;
+                item.progress = useGdriveDesktop
+                  ? Math.min(90, Math.round(percent * 0.9))
+                  : percent;
+                item.message = message;
+                item.updatedAt = new Date().toISOString();
+                this.refreshJobSummaryThrottled(job);
+              },
+            },
+          );
+
+          if (isCancelled()) {
+            if (tempStagingDir) {
+              fs.rmSync(tempStagingDir, { recursive: true, force: true });
+            }
+            markItemCancelled();
+            return;
+          }
+
+          let finalFiles = result.files;
+          let remotePaths: string[] | undefined;
+
+          if (useGdriveDesktop) {
+            const transferRes = await transferStagedFilesToGdriveDesktop(result.files, {
+              mountPath: settings.gdriveMountPath,
+              subfolder: settings.gdriveSubfolder,
+              stagingRootToClean: tempStagingDir,
+              signal: itemController.signal,
+              onProgress: (percent, message) => {
+                if (isCancelled()) return;
+                item.progress = percent;
+                item.message = message;
+                item.updatedAt = new Date().toISOString();
+                this.refreshJobSummaryThrottled(job);
+              },
+            });
+            finalFiles = transferRes.transferredFiles;
+            remotePaths = transferRes.remotePaths;
+          }
+
+          if (isCancelled()) {
+            if (tempStagingDir) {
+              fs.rmSync(tempStagingDir, { recursive: true, force: true });
+            }
+            markItemCancelled();
+            return;
+          }
+
+          this.itemDiskFiles.set(itemKey, finalFiles);
+          this.archiveDiskFiles.set(item.awemeId, finalFiles);
+
+          const savedMeta = finalFiles.map((f) => ({
+            kind: f.kind,
+            filename: f.filename,
+            relativePath: f.relativePath,
+            sizeBytes: f.sizeBytes,
+          }));
+
+          const relOutputDir = path.relative(process.cwd(), result.outputDir);
+          const displayOutputDir =
+            relOutputDir && !relOutputDir.startsWith('..')
+              ? relOutputDir
+              : result.outputDir;
+
+          const gdriveDisplaySub = settings.gdriveSubfolder.trim() || '我的云端硬盘';
+
+          item.sizeBytes = result.totalBytes;
+          item.savedFiles = savedMeta;
+          item.remotePaths = remotePaths;
+          item.downloadReady = finalFiles.length > 0;
+          item.status = 'success';
+          item.skippedReason = undefined;
+          item.progress = 100;
+          item.imageCount = item.imageCount ?? item.imageUrls?.length ?? 0;
+          // Release ephemeral CDN URL strings once media is persisted to reduce heap footprint
+          item.mediaUrl = undefined;
+          item.imageUrls = undefined;
+          item.coverUrl = undefined;
+          item.musicUrl = undefined;
+          item.avatarUrl = undefined;
+          item.message = useGdriveDesktop
+            ? `已写入 ${finalFiles.length} 个文件至 Google Drive（${gdriveDisplaySub}，后台自动流式上传）`
+            : `已真实下载 ${finalFiles.length} 个文件至 ${displayOutputDir}`;
+          item.updatedAt = new Date().toISOString();
+
+          this.archive.set(item.awemeId, {
             awemeId: item.awemeId,
             title: item.title,
             author: item.author,
             authorId: item.authorId,
-            publishDate: item.publishDate,
-            publishTs: 0,
-            mediaType: item.type,
-            videoUrl: item.mediaUrl,
-            videoUri: item.videoUri,
-            isNeedSetCookie: item.isNeedSetCookie,
-            width: item.width,
-            height: item.height,
-            sourceWidth: item.sourceWidth,
-            sourceHeight: item.sourceHeight,
-            imageUrls: item.imageUrls || [],
-            coverUrl: item.coverUrl,
-            musicUrl: item.musicUrl,
-            avatarUrl: item.avatarUrl,
-            sizeBytes: item.sizeBytes,
-          },
-          item.filename,
-          item.folderName,
-          settings,
-          {
-            signal,
-            rootDirOverride: tempStagingDir,
+            type: item.type,
             mode: item.mode,
-            onProgress: (percent, message) => {
-              item.progress = useGdriveDesktop
-                ? Math.min(90, Math.round(percent * 0.9))
-                : percent;
-              item.message = message;
-              item.updatedAt = new Date().toISOString();
-              this.refreshJobSummary(job);
-            },
-          },
-        );
-
-        let finalFiles = result.files;
-        let remotePaths: string[] | undefined;
-
-        if (useGdriveDesktop) {
-          const transferRes = await transferStagedFilesToGdriveDesktop(result.files, {
-            mountPath: settings.gdriveMountPath,
-            subfolder: settings.gdriveSubfolder,
-            stagingRootToClean: tempStagingDir,
-            signal,
-            onProgress: (percent, message) => {
-              item.progress = percent;
-              item.message = message;
-              item.updatedAt = new Date().toISOString();
-              this.refreshJobSummary(job);
-            },
+            publishDate: item.publishDate,
+            downloadedAt: item.updatedAt,
+            quality: item.quality,
+            sizeBytes: result.totalBytes,
+            filename: item.filename,
+            folderName: item.folderName,
+            sourceUrl: item.sourceUrl,
+            artifacts: item.artifacts,
+            savedFiles: savedMeta,
+            remotePaths,
+            filePresent: true,
           });
-          finalFiles = transferRes.transferredFiles;
-          remotePaths = transferRes.remotePaths;
-        }
 
-        this.itemDiskFiles.set(`${job.jobId}:${item.itemId}`, finalFiles);
-        this.archiveDiskFiles.set(item.awemeId, finalFiles);
-
-        const savedMeta = finalFiles.map((f) => ({
-          kind: f.kind,
-          filename: f.filename,
-          relativePath: f.relativePath,
-          sizeBytes: f.sizeBytes,
-        }));
-
-        const relOutputDir = path.relative(process.cwd(), result.outputDir);
-        const displayOutputDir =
-          relOutputDir && !relOutputDir.startsWith('..')
-            ? relOutputDir
-            : result.outputDir;
-
-        const gdriveDisplaySub = settings.gdriveSubfolder.trim() || '我的云端硬盘';
-
-        item.sizeBytes = result.totalBytes;
-        item.savedFiles = savedMeta;
-        item.remotePaths = remotePaths;
-        item.downloadReady = finalFiles.length > 0;
-        item.status = 'success';
-        item.progress = 100;
-        item.message = useGdriveDesktop
-          ? `已写入 ${finalFiles.length} 个文件至 Google Drive（${gdriveDisplaySub}，后台自动流式上传）`
-          : `已真实下载 ${finalFiles.length} 个文件至 ${displayOutputDir}`;
-        item.updatedAt = new Date().toISOString();
-
-        this.archive.set(item.awemeId, {
-          awemeId: item.awemeId,
-          title: item.title,
-          author: item.author,
-          authorId: item.authorId,
-          type: item.type,
-          mode: item.mode,
-          publishDate: item.publishDate,
-          downloadedAt: item.updatedAt,
-          quality: item.quality,
-          sizeBytes: result.totalBytes,
-          filename: item.filename,
-          folderName: item.folderName,
-          sourceUrl: item.sourceUrl,
-          artifacts: item.artifacts,
-          savedFiles: savedMeta,
-          remotePaths,
-          filePresent: true,
-        });
-
-        this.refreshJobSummary(job);
-        this.persistStateNow();
-        return;
-      } catch (err) {
-        if (tempStagingDir) {
-          fs.rmSync(tempStagingDir, { recursive: true, force: true });
-        }
-        lastError = err instanceof Error ? err.message : 'CDN 下载异常';
-        if (attempt < maxAttempts && !signal.aborted) {
-          item.retries = attempt;
-          item.message = `下载失败（${lastError}），准备第 ${attempt} 次重试...`;
-          item.updatedAt = new Date().toISOString();
-          await new Promise((r) => setTimeout(r, 800 * attempt));
+          this.refreshJobSummary(job);
+          this.schedulePersistState();
+          return;
+        } catch (err) {
+          if (tempStagingDir) {
+            fs.rmSync(tempStagingDir, { recursive: true, force: true });
+          }
+          if (err instanceof OversizedVideoError) {
+            item.sizeBytes = err.actualSizeBytes;
+            item.status = 'skipped';
+            item.skippedReason = 'oversized';
+            item.progress = 100;
+            item.downloadReady = false;
+            item.message = `视频实际体积 ${(err.actualSizeBytes / 1048576).toFixed(1)} MB 超过阈值 ${(err.limitBytes / 1048576).toFixed(0)} MB，已自动跳过（可点右侧单独下载）`;
+            item.updatedAt = new Date().toISOString();
+            this.refreshJobSummary(job);
+            this.schedulePersistState();
+            return;
+          }
+          if (isCancelled()) {
+            markItemCancelled();
+            return;
+          }
+          lastError = err instanceof Error ? err.message : 'CDN 下载异常';
+          if (attempt < maxAttempts && !isCancelled()) {
+            item.retries = attempt;
+            item.message = `下载失败（${lastError}），准备第 ${attempt} 次重试...`;
+            item.updatedAt = new Date().toISOString();
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                itemController.signal.removeEventListener('abort', onAbortSleep);
+                resolve();
+              }, 800 * attempt);
+              const onAbortSleep = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              itemController.signal.addEventListener('abort', onAbortSleep, { once: true });
+            });
+          }
         }
       }
+
+      if (isCancelled()) {
+        markItemCancelled();
+        return;
+      }
+
+      item.status = 'failed';
+      item.progress = 0;
+      item.downloadReady = false;
+      item.message = lastError;
+      item.updatedAt = new Date().toISOString();
+      this.refreshJobSummary(job);
+      this.schedulePersistState();
+    } finally {
+      jobSignal.removeEventListener('abort', onJobAbort);
+      this.itemAbortControllers.delete(itemKey);
+    }
+  }
+
+  downloadSingleJobItem(jobId: string, itemId: string): BatchJob | undefined {
+    this.ensureInitialized();
+    const job = this.jobs.get(jobId);
+    if (!job) return undefined;
+    const item = job.items.find((i) => i.itemId === itemId);
+    if (!item) return undefined;
+
+    if (item.status === 'running' || item.status === 'pending') {
+      return job;
     }
 
-    item.status = 'failed';
+    const itemKey = `${jobId}:${itemId}`;
+    this.cancelledJobs.delete(jobId);
+    this.cancelledItems.delete(itemKey);
+
+    item.status = 'pending';
+    item.skippedReason = undefined;
     item.progress = 0;
     item.downloadReady = false;
-    item.message = lastError;
+    item.message = '已启动单独下载（忽略体积阈值）';
     item.updatedAt = new Date().toISOString();
+
+    job.status = 'running';
+    job.finishedAt = undefined;
     this.refreshJobSummary(job);
     this.persistStateNow();
+
+    const effectiveSettings: BatchSettings = {
+      ...job.settingsSnapshot,
+      cookieString: this.settings.cookieString,
+    };
+
+    const parentSignal =
+      this.jobAbortControllers.get(jobId)?.signal ?? new AbortController().signal;
+
+    void this.downloadSingleItem(job, item, effectiveSettings, parentSignal, {
+      ignoreSizeLimit: true,
+    }).finally(() => {
+      this.refreshJobSummary(job);
+      if (job.pending === 0 && job.running === 0) {
+        job.finishedAt = new Date().toISOString();
+        if (job.failed === 0) {
+          job.status = 'success';
+        } else if (job.success > 0 || job.skipped > 0) {
+          job.status = 'partial';
+        } else if (job.items.every((i) => i.status === 'cancelled')) {
+          job.status = 'cancelled';
+        } else {
+          job.status = 'failed';
+        }
+      }
+      this.persistStateNow();
+    });
+
+    return job;
+  }
+
+  cancelJobItem(jobId: string, itemId: string): BatchJob | undefined {
+    this.ensureInitialized();
+    const job = this.jobs.get(jobId);
+    if (!job) return undefined;
+    const item = job.items.find((i) => i.itemId === itemId);
+    if (!item) return undefined;
+
+    if (item.status === 'pending' || item.status === 'running') {
+      const itemKey = `${jobId}:${itemId}`;
+      this.cancelledItems.add(itemKey);
+      this.itemAbortControllers.get(itemKey)?.abort();
+
+      item.status = 'cancelled';
+      item.progress = 0;
+      item.downloadReady = false;
+      item.message = '已手动取消该作品';
+      item.updatedAt = new Date().toISOString();
+
+      this.refreshJobSummary(job);
+      if (
+        (job.status === 'pending' || job.status === 'running') &&
+        job.pending === 0 &&
+        job.running === 0
+      ) {
+        job.finishedAt = job.finishedAt || new Date().toISOString();
+        job.status = job.success > 0 || job.skipped > 0 ? 'partial' : 'cancelled';
+      }
+      this.persistStateNow();
+    }
+
+    return job;
   }
 
   cancelJob(jobId: string): BatchJob | undefined {
@@ -1199,6 +1537,8 @@ export class BatchJobStore {
       for (const item of job.items) {
         if (item.status === 'pending' || item.status === 'running') {
           item.status = 'cancelled';
+          item.progress = 0;
+          item.downloadReady = false;
           item.message = '任务已手动取消';
           item.updatedAt = new Date().toISOString();
         }
@@ -1218,6 +1558,7 @@ export class BatchJobStore {
     let retried = 0;
     for (const item of job.items) {
       if (item.status === 'failed' || item.status === 'cancelled') {
+        this.cancelledItems.delete(`${jobId}:${item.itemId}`);
         item.status = 'pending';
         item.progress = 0;
         item.retries += 1;

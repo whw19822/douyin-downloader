@@ -36,7 +36,12 @@ function ensurePrivateDirSync(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
 }
 
-function writeJsonAtomicSync(filePath: string, payload: unknown, mode = 0o600): void {
+function writeJsonAtomicSync(
+  filePath: string,
+  payload: unknown,
+  mode = 0o600,
+  pretty = true,
+): void {
   const dir = path.dirname(filePath);
   ensurePrivateDirSync(dir);
 
@@ -45,7 +50,9 @@ function writeJsonAtomicSync(filePath: string, payload: unknown, mode = 0o600): 
     .slice(2, 8)}.tmp`;
 
   try {
-    const serialized = JSON.stringify(payload, null, 2);
+    const serialized = pretty
+      ? JSON.stringify(payload, null, 2)
+      : JSON.stringify(payload);
     fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
@@ -167,7 +174,7 @@ export class PersistenceStore {
       ...state,
     };
     try {
-      writeJsonAtomicSync(this.statePath, payload, 0o600);
+      writeJsonAtomicSync(this.statePath, payload, 0o600, false);
     } catch (err) {
       console.warn('[PersistenceStore] Failed to save state:', err);
     }

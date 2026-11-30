@@ -960,33 +960,65 @@ export function BatchDownloaderView({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
               <label
-                htmlFor="concurrency-range"
-                className="font-medium text-slate-700 dark:text-slate-300"
+                htmlFor="max-video-size-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                并发下载线程数
+                跳过超大视频阈值（MB，0 = 不限制）
               </label>
-              <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                {settings.concurrency} 线程
-              </span>
+              <input
+                id="max-video-size-input"
+                type="number"
+                min={0}
+                max={10240}
+                step={10}
+                value={settings.maxVideoSizeMb}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settings,
+                    maxVideoSizeMb: Math.max(0, Number(e.target.value) || 0),
+                  })
+                }
+                placeholder="0 = 不限制，例如 100"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
+              />
             </div>
-            <input
-              id="concurrency-range"
-              type="range"
-              min={1}
-              max={12}
-              value={settings.concurrency}
-              onChange={(e) =>
-                onChangeSettings({
-                  ...settings,
-                  concurrency: Number(e.target.value),
-                })
-              }
-              className="w-full accent-rose-600 cursor-pointer"
-            />
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label
+                  htmlFor="concurrency-range"
+                  className="font-medium text-slate-700 dark:text-slate-300"
+                >
+                  并发下载线程数
+                </label>
+                <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                  {settings.concurrency} 线程
+                </span>
+              </div>
+              <input
+                id="concurrency-range"
+                type="range"
+                min={1}
+                max={12}
+                value={settings.concurrency}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settings,
+                    concurrency: Number(e.target.value),
+                  })
+                }
+                className="w-full accent-rose-600 cursor-pointer mt-2"
+              />
+            </div>
           </div>
+          {settings.maxVideoSizeMb > 0 && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 -mt-2">
+              超过 {settings.maxVideoSizeMb} MB 的视频将自动跳过，稍后可在「任务队列 → 超大跳过」中按需单独点击下载。
+            </p>
+          )}
 
           <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2.5">
             <label className="flex items-center justify-between gap-3 cursor-pointer">

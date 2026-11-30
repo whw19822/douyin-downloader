@@ -92,6 +92,7 @@ export interface BatchSettings {
   gdriveMountPath: string;
   gdriveSubfolder: string;
   minFreeDiskGb: number;
+  maxVideoSizeMb: number;
 }
 
 export type JobStatus =
@@ -133,6 +134,7 @@ export interface JobItem {
   filename: string;
   folderName: string;
   status: JobItemStatus;
+  skippedReason?: 'incremental' | 'oversized';
   progress: number;
   retries: number;
   message: string;
@@ -145,6 +147,7 @@ export interface JobItem {
   sourceWidth?: number;
   sourceHeight?: number;
   imageUrls?: string[];
+  imageCount?: number;
   coverUrl?: string;
   musicUrl?: string;
   avatarUrl?: string;
@@ -245,4 +248,5 @@ export const DEFAULT_BATCH_SETTINGS: BatchSettings = {
   gdriveMountPath: '',
   gdriveSubfolder: 'DouyinBackup',
   minFreeDiskGb: 5,
+  maxVideoSizeMb: 0,
 };

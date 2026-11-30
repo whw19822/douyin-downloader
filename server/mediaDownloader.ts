@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ZipArchive } from 'archiver';
 import type { Response } from 'express';
@@ -69,6 +69,20 @@ export interface MediaDownloadResult {
   files: DownloadedFileRecord[];
   totalBytes: number;
   outputDir: string;
+}
+
+export class OversizedVideoError extends Error {
+  readonly actualSizeBytes: number;
+  readonly limitBytes: number;
+
+  constructor(actualSizeBytes: number, limitBytes: number) {
+    const actualMb = (actualSizeBytes / 1048576).toFixed(1);
+    const limitMb = (limitBytes / 1048576).toFixed(0);
+    super(`视频体积 ${actualMb} MB 超过阈值 ${limitMb} MB，已自动跳过`);
+    this.name = 'OversizedVideoError';
+    this.actualSizeBytes = actualSizeBytes;
+    this.limitBytes = limitBytes;
+  }
 }
 
 export function guessImageExt(url: string, contentType?: string | null): string {
@@ -169,32 +183,37 @@ export async function probeOriginalVideoUrl(
         redirect: 'follow',
         signal: controller.signal,
       });
-      if (res.status !== 200 && res.status !== 206) continue;
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.startsWith('video/')) continue;
+      try {
+        if (res.status !== 200 && res.status !== 206) continue;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('video/')) continue;
 
-      const finalUrl = res.url || candidate.url;
-      if (!isAllowedMediaHost(finalUrl)) continue;
+        const finalUrl = res.url || candidate.url;
+        if (!isAllowedMediaHost(finalUrl)) continue;
 
-      const contentRange = res.headers.get('content-range') || '';
-      const rawTotal = contentRange.includes('/')
-        ? contentRange.split('/').pop()
-        : res.headers.get('content-length');
-      const totalSize = Number(rawTotal || 0);
-      if (!Number.isFinite(totalSize) || totalSize <= 0) continue;
+        const contentRange = res.headers.get('content-range') || '';
+        const rawTotal = contentRange.includes('/')
+          ? contentRange.split('/').pop()
+          : res.headers.get('content-length');
+        const totalSize = Number(rawTotal || 0);
+        if (!Number.isFinite(totalSize) || totalSize <= 0) continue;
 
-      // When source metadata proves a higher resolution exists (e.g. 2160x3840 source while
-      // web bit_rate capped at 1080x1920), allow promoting H.265 4K masters even if their
-      // byte size is close to an H.264 1080p track; otherwise strictly require larger size.
-      if (selectedSizeBytes > 0) {
-        const threshold = options.preferHigherResSource
-          ? Math.round(selectedSizeBytes * 0.65)
-          : selectedSizeBytes;
-        if (totalSize <= threshold) {
-          continue;
+        // When source metadata proves a higher resolution exists (e.g. 2160x3840 source while
+        // web bit_rate capped at 1080x1920), allow promoting H.265 4K masters even if their
+        // byte size is close to an H.264 1080p track; otherwise strictly require larger size.
+        if (selectedSizeBytes > 0) {
+          const threshold = options.preferHigherResSource
+            ? Math.round(selectedSizeBytes * 0.65)
+            : selectedSizeBytes;
+          if (totalSize <= threshold) {
+            continue;
+          }
         }
+        return { url: finalUrl, sizeBytes: totalSize, userAgent: candidate.userAgent };
+      } finally {
+        // Always cancel unread probe response streams so undici never buffers or leaks sockets
+        await res.body?.cancel().catch(() => undefined);
       }
-      return { url: finalUrl, sizeBytes: totalSize, userAgent: candidate.userAgent };
     } catch {
       // try next probe endpoint
     } finally {
@@ -214,6 +233,7 @@ async function downloadBinaryFile(
     userAgent?: string;
     accept?: string;
     adjustExtByContentType?: boolean;
+    maxSizeBytes?: number;
     onProgress?: (received: number, total: number) => void;
     signal?: AbortSignal;
   } = {},
@@ -239,14 +259,24 @@ async function downloadBinaryFile(
   });
 
   if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(`CDN 下载失败 (HTTP ${response.status})`);
   }
 
   if (!isAllowedMediaHost(response.url)) {
+    await response.body.cancel().catch(() => undefined);
     throw new Error('媒体重定向目标域名不受信任');
   }
 
   const contentLength = Number(response.headers.get('content-length') || 0);
+  const maxSizeBytes =
+    options.maxSizeBytes && options.maxSizeBytes > 0 ? options.maxSizeBytes : 0;
+
+  if (maxSizeBytes > 0 && contentLength > maxSizeBytes) {
+    await response.body.cancel().catch(() => undefined);
+    throw new OversizedVideoError(contentLength, maxSizeBytes);
+  }
+
   const contentType = response.headers.get('content-type');
   let finalPath = destPath;
   if (options.adjustExtByContentType && contentType) {
@@ -260,17 +290,39 @@ async function downloadBinaryFile(
 
   const tmpPath = `${finalPath}.part`;
   let received = 0;
+  let lastProgressAt = 0;
 
   try {
     const nodeReadable = Readable.fromWeb(
       response.body as unknown as import('node:stream/web').ReadableStream,
+      { highWaterMark: 128 * 1024 },
     );
-    nodeReadable.on('data', (chunk: Buffer) => {
-      received += chunk.length;
-      options.onProgress?.(received, contentLength);
+
+    // Use a Transform stream inside pipeline() rather than a raw 'data' listener
+    // so Node preserves strict end-to-end backpressure and keeps RAM bounded per download.
+    const progressTransform = new Transform({
+      highWaterMark: 128 * 1024,
+      transform(chunk: Buffer, _encoding, callback) {
+        received += chunk.length;
+        if (maxSizeBytes > 0 && received > maxSizeBytes) {
+          callback(new OversizedVideoError(Math.max(received, contentLength), maxSizeBytes));
+          return;
+        }
+        const now = Date.now();
+        if (options.onProgress && now - lastProgressAt >= 250) {
+          lastProgressAt = now;
+          options.onProgress(received, contentLength);
+        }
+        callback(null, chunk);
+      },
     });
-    const fileStream = fs.createWriteStream(tmpPath);
-    await pipeline(nodeReadable, fileStream);
+
+    const fileStream = fs.createWriteStream(tmpPath, {
+      highWaterMark: 128 * 1024,
+    });
+    await pipeline(nodeReadable, progressTransform, fileStream, {
+      signal: options.signal,
+    });
 
     const stat = await fsp.stat(tmpPath);
     if (stat.size === 0) {
@@ -279,6 +331,7 @@ async function downloadBinaryFile(
     await fsp.rename(tmpPath, finalPath);
     return { sizeBytes: stat.size, contentType, finalPath };
   } catch (err) {
+    await response.body.cancel().catch(() => undefined);
     await fsp.rm(tmpPath, { force: true }).catch(() => undefined);
     throw err;
   }
@@ -378,6 +431,7 @@ export async function downloadAwemeMediaToDisk(
     signal?: AbortSignal;
     rootDirOverride?: string;
     mode?: DownloadMode;
+    maxVideoSizeBytes?: number;
   } = {},
 ): Promise<MediaDownloadResult> {
   const { rootDir, itemDir, safeStem } = resolveMediaOutputLocation(
@@ -436,6 +490,11 @@ export async function downloadAwemeMediaToDisk(
       Boolean(media.videoUri) &&
       (settings.videoQuality === 'original' || settings.videoQuality === 'highest');
 
+    const maxVideoSizeBytes =
+      options.maxVideoSizeBytes && options.maxVideoSizeBytes > 0
+        ? options.maxVideoSizeBytes
+        : 0;
+
     if (shouldProbeOriginal && media.videoUri) {
       options.onProgress?.(6, '正在探测更高清/原始画质视频流...');
       const probed = await probeOriginalVideoUrl(media.videoUri, media.sizeBytes, {
@@ -447,7 +506,14 @@ export async function downloadAwemeMediaToDisk(
       if (probed?.url) {
         targetVideoUrl = probed.url;
         targetUserAgent = probed.userAgent;
+        if (maxVideoSizeBytes > 0 && probed.sizeBytes > maxVideoSizeBytes) {
+          throw new OversizedVideoError(probed.sizeBytes, maxVideoSizeBytes);
+        }
       }
+    }
+
+    if (maxVideoSizeBytes > 0 && media.sizeBytes > maxVideoSizeBytes) {
+      throw new OversizedVideoError(media.sizeBytes, maxVideoSizeBytes);
     }
 
     options.onProgress?.(10, '正在连接抖音 CDN 流式下载无水印视频...');
@@ -456,6 +522,7 @@ export async function downloadAwemeMediaToDisk(
       downloaded = await downloadBinaryFile(targetVideoUrl, dest, {
         cookieString: settings.cookieString,
         userAgent: targetUserAgent,
+        maxSizeBytes: maxVideoSizeBytes || undefined,
         signal: options.signal,
         onProgress: (received, total) => {
           if (total > 0) {
@@ -473,10 +540,14 @@ export async function downloadAwemeMediaToDisk(
         },
       });
     } catch (err) {
+      if (err instanceof OversizedVideoError) {
+        throw err;
+      }
       if (targetVideoUrl !== media.videoUrl && !options.signal?.aborted) {
         // Fallback to selected highest transcoded track if probed original stream fails
         downloaded = await downloadBinaryFile(media.videoUrl, dest, {
           cookieString: settings.cookieString,
+          maxSizeBytes: maxVideoSizeBytes || undefined,
           signal: options.signal,
         });
       } else {

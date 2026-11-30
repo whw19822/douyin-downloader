@@ -469,7 +469,7 @@ export function HotAndSettingsView({
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
               />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="space-y-1.5">
                 <label
                   htmlFor="settings-gdrive-subfolder"
@@ -493,7 +493,7 @@ export function HotAndSettingsView({
                   htmlFor="settings-min-free-disk"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  本地剩余空间保护阈值（GB，0 = 关闭）
+                  磁盘剩余保护（GB，0 = 关闭）
                 </label>
                 <input
                   id="settings-min-free-disk"
@@ -506,6 +506,29 @@ export function HotAndSettingsView({
                     setDraft({
                       ...draft,
                       minFreeDiskGb: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="settings-max-video-size"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  跳过大视频阈值（MB，0 = 不限）
+                </label>
+                <input
+                  id="settings-max-video-size"
+                  type="number"
+                  min={0}
+                  max={10240}
+                  step={10}
+                  value={draft.maxVideoSizeMb}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      maxVideoSizeMb: Math.max(0, Number(e.target.value) || 0),
                     })
                   }
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"

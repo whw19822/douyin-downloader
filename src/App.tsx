@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import {
   cancelJobApi,
+  cancelJobItemApi,
   createBatchJobApi,
   deleteArchiveItemApi,
   deleteJobApi,
+  downloadJobItemApi,
   getPreferencesApi,
   getSettingsApi,
   listArchiveApi,
@@ -138,9 +140,13 @@ export function App() {
     }
   }, [darkMode]);
 
-  const refreshData = useCallback(async () => {
-    const [jobsRes, archiveRes] = await Promise.all([listJobsApi(), listArchiveApi()]);
+  const refreshJobs = useCallback(async () => {
+    const jobsRes = await listJobsApi();
     setJobs(jobsRes.jobs);
+  }, []);
+
+  const refreshArchive = useCallback(async () => {
+    const archiveRes = await listArchiveApi();
     setArchive(archiveRes.items);
   }, []);
 
@@ -181,14 +187,49 @@ export function App() {
     () => jobs.some((j) => j.status === 'pending' || j.status === 'running'),
     [jobs],
   );
+  const prevHasActiveJobsRef = useRef(false);
+
+  // Sequential non-overlapping polling prevents in-flight request pile-up and RAM spikes on 3,000+ item jobs
+  useEffect(() => {
+    if (!hasActiveJobs) {
+      if (prevHasActiveJobsRef.current) {
+        void refreshArchive().catch(() => undefined);
+      }
+      prevHasActiveJobsRef.current = false;
+      return;
+    }
+    prevHasActiveJobsRef.current = true;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const poll = async () => {
+      try {
+        await refreshJobs();
+      } catch {
+        // ignore transient poll errors
+      }
+      if (!cancelled) {
+        timer = setTimeout(() => {
+          void poll();
+        }, 1200);
+      }
+    };
+
+    timer = setTimeout(() => {
+      void poll();
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [hasActiveJobs, refreshJobs, refreshArchive]);
 
   useEffect(() => {
-    if (!hasActiveJobs) return;
-    const interval = setInterval(() => {
-      void refreshData();
-    }, 550);
-    return () => clearInterval(interval);
-  }, [hasActiveJobs, refreshData]);
+    if (activeTab === 'archive') {
+      void refreshArchive().catch(() => undefined);
+    }
+  }, [activeTab, refreshArchive]);
 
   const activeJobCount = useMemo(
     () => jobs.filter((j) => j.status === 'pending' || j.status === 'running').length,
@@ -232,6 +273,26 @@ export function App() {
       showNotice('已取消该批量任务');
     } catch (err) {
       showNotice(err instanceof Error ? err.message : '取消失败');
+    }
+  };
+
+  const handleCancelJobItem = async (jobId: string, itemId: string) => {
+    try {
+      const { job } = await cancelJobItemApi(jobId, itemId);
+      setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
+      showNotice('已取消该作品的下载');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : '取消作品失败');
+    }
+  };
+
+  const handleDownloadJobItem = async (jobId: string, itemId: string) => {
+    try {
+      const { job } = await downloadJobItemApi(jobId, itemId);
+      setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
+      showNotice('已开始单独下载该作品（忽略体积阈值）');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : '启动单独下载失败');
     }
   };
 
@@ -432,6 +493,8 @@ export function App() {
               jobs={jobs}
               loading={loadingInitial}
               onCancelJob={handleCancelJob}
+              onCancelJobItem={handleCancelJobItem}
+              onDownloadJobItem={handleDownloadJobItem}
               onRetryJob={handleRetryJob}
               onDeleteJob={handleDeleteJob}
               onGoToBatch={() => setActiveTab('batch')}

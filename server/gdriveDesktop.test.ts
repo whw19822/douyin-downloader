@@ -11,7 +11,7 @@ import {
   transferStagedFilesToGdriveDesktop,
   waitForSufficientDiskSpace,
 } from './gdriveDesktop';
-import { BatchJobStore } from './jobStore';
+import { BatchJobStore, serializeJobForClient } from './jobStore';
 
 test('normalizeGdriveSubfolder and resolveGdriveTargetDir validate and normalize paths', () => {
   assert.deepEqual(normalizeGdriveSubfolder('  /DouyinBackup/Likes/ '), {
@@ -339,6 +339,154 @@ test('BatchJobStore caches discovered works by discoveryId so large jobs submit 
     );
     assert.ok(job.items.every((i) => i.status === 'skipped'));
     void store;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BatchJobStore.cancelJobItem cancels only the targeted item without cancelling sibling items', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-cancel-item-'));
+  try {
+    const store = new BatchJobStore({ dataDir: tmpDir });
+    const now = new Date().toISOString();
+    const jobId = 'job-cancel-single';
+    const itemA = {
+      itemId: `${jobId}-1`,
+      awemeId: '1001',
+      sourceUrl: 'https://www.douyin.com/video/1001',
+      resolvedUrl: 'https://www.douyin.com/video/1001',
+      type: 'video' as const,
+      mode: 'post' as const,
+      title: '作品 A',
+      author: '作者',
+      authorId: 'u1',
+      publishDate: '2026-11-30',
+      quality: 'highest' as const,
+      sizeBytes: 0,
+      filename: 'a',
+      folderName: 'a',
+      status: 'running' as const,
+      progress: 40,
+      retries: 0,
+      message: '正在下载',
+      upstreamStatus: 'live' as const,
+      artifacts: ['MP4 视频'],
+      savedFiles: [],
+      downloadReady: false,
+      updatedAt: now,
+    };
+    const itemB = {
+      ...itemA,
+      itemId: `${jobId}-2`,
+      awemeId: '1002',
+      title: '作品 B',
+      status: 'pending' as const,
+      progress: 0,
+      message: '等待中',
+    };
+
+    const jobsMap = (store as unknown as { jobs: Map<string, unknown> }).jobs;
+    const itemControllers = (
+      store as unknown as { itemAbortControllers: Map<string, AbortController> }
+    ).itemAbortControllers;
+    const ctrlA = new AbortController();
+    itemControllers.set(`${jobId}:${itemA.itemId}`, ctrlA);
+
+    jobsMap.set(jobId, {
+      jobId,
+      label: '测试任务',
+      createdAt: now,
+      status: 'running',
+      sourceUrls: [],
+      settingsSnapshot: {
+        ...store.getSettings(),
+        hasCookie: false,
+      },
+      items: [itemA, itemB],
+      total: 2,
+      success: 0,
+      skipped: 0,
+      failed: 0,
+      pending: 1,
+      running: 1,
+      progressPercent: 20,
+      downloadableCount: 0,
+    });
+
+    const updated = store.cancelJobItem(jobId, itemA.itemId);
+    assert.ok(updated);
+    assert.equal(ctrlA.signal.aborted, true);
+    assert.equal(updated!.items[0].status, 'cancelled');
+    assert.equal(updated!.items[0].message, '已手动取消该作品');
+    assert.equal(updated!.items[1].status, 'pending');
+    assert.equal(updated!.status, 'running');
+
+    // Cancelling the last remaining pending item finalizes the job as cancelled
+    const afterAll = store.cancelJobItem(jobId, itemB.itemId);
+    assert.ok(afterAll);
+    assert.equal(afterAll!.items[1].status, 'cancelled');
+    assert.equal(afterAll!.status, 'cancelled');
+    assert.ok(afterAll!.finishedAt);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BatchJobStore skips oversized videos when maxVideoSizeMb is set and serializeJobForClient strips heavy URL fields', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-oversized-test-'));
+  try {
+    const store = new BatchJobStore({ dataDir: tmpDir });
+    store.updateSettings({ maxVideoSizeMb: 100 });
+    assert.equal(store.getSettings().maxVideoSizeMb, 100);
+
+    const job = await store.createJob({
+      works: [
+        {
+          awemeId: '8800001',
+          sourceUrl: 'https://www.douyin.com/video/8800001',
+          type: 'video',
+          mode: 'like',
+          title: '250MB 超大 4K 视频',
+          author: '摄影师',
+          authorId: 'u1',
+          publishDate: '2026-11-30',
+          publishTs: 0,
+          videoUrl: 'https://v3-web.douyinvod.com/huge.mp4',
+          coverUrl: 'https://p3-pc.douyinpic.com/cover.jpg',
+          imageUrls: [],
+          sizeBytes: 250 * 1048576,
+        },
+        {
+          awemeId: '8800002',
+          sourceUrl: 'https://www.douyin.com/note/8800002',
+          type: 'gallery',
+          mode: 'like',
+          title: '普通图文不受视频体积阈值影响',
+          author: '摄影师',
+          authorId: 'u1',
+          publishDate: '2026-11-30',
+          publishTs: 0,
+          imageUrls: [
+            'https://p3-pc.douyinpic.com/1.jpg',
+            'https://p3-pc.douyinpic.com/2.jpg',
+          ],
+          sizeBytes: 200 * 1048576,
+        },
+      ],
+    });
+
+    // Cancel immediately so gallery item doesn't attempt live CDN fetch
+    store.cancelJob(job.jobId);
+
+    assert.equal(job.items[0].status, 'skipped');
+    assert.equal(job.items[0].skippedReason, 'oversized');
+    assert.match(job.items[0].message, /超过阈值 100 MB/);
+
+    const lean = serializeJobForClient(job);
+    assert.equal(lean.items[0].mediaUrl, undefined);
+    assert.equal(lean.items[0].coverUrl, undefined);
+    assert.equal(lean.items[1].imageUrls, undefined);
+    assert.equal(lean.items[1].imageCount, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

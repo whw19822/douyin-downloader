@@ -115,6 +115,20 @@ export function cancelJobApi(jobId: string) {
   );
 }
 
+export function cancelJobItemApi(jobId: string, itemId: string) {
+  return requestJson<{ job: BatchJob }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(itemId)}/cancel`,
+    { method: 'POST' },
+  );
+}
+
+export function downloadJobItemApi(jobId: string, itemId: string) {
+  return requestJson<{ job: BatchJob }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(itemId)}/download`,
+    { method: 'POST' },
+  );
+}
+
 export function retryJobApi(jobId: string) {
   return requestJson<{ job: BatchJob }>(
     `/api/jobs/${encodeURIComponent(jobId)}/retry`,
