@@ -61,7 +61,7 @@ export async function createAndStartServer(
 
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '100mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -90,6 +90,40 @@ export async function createAndStartServer(
     } catch {
       res.status(500).json({ error: '链接解析失败，请检查输入格式' });
     }
+  });
+
+  app.post('/api/discover/start', (req, res) => {
+    try {
+      const rawText = typeof req.body?.rawText === 'string' ? req.body.rawText : '';
+      if (!rawText.trim()) {
+        res.status(400).json({ error: '请先输入至少一条抖音链接' });
+        return;
+      }
+      const settings = (req.body?.settings || {}) as Partial<BatchSettings>;
+      if (settings.filenameTemplate !== undefined) {
+        const check = validateNamingTemplate(settings.filenameTemplate);
+        if (!check.valid) delete settings.filenameTemplate;
+      }
+      if (settings.folderTemplate !== undefined) {
+        const check = validateNamingTemplate(settings.folderTemplate);
+        if (!check.valid) delete settings.folderTemplate;
+      }
+      const session = jobStore.startDiscoverySession(rawText, settings);
+      res.status(202).json(session);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '启动作品列表解析失败',
+      });
+    }
+  });
+
+  app.get('/api/discover/:sessionId', (req, res) => {
+    const session = jobStore.getDiscoverySession(req.params.sessionId);
+    if (!session) {
+      res.status(404).json({ error: '未找到对应的解析会话' });
+      return;
+    }
+    res.json(session);
   });
 
   app.post('/api/discover', async (req, res) => {
@@ -140,6 +174,15 @@ export async function createAndStartServer(
     req.setTimeout(10 * 60_000);
     res.setTimeout(10 * 60_000);
     try {
+      const discoveryId =
+        typeof req.body?.discoveryId === 'string'
+          ? req.body.discoveryId.trim()
+          : '';
+      const selectedAwemeIds = Array.isArray(req.body?.selectedAwemeIds)
+        ? req.body.selectedAwemeIds.filter(
+            (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0,
+          )
+        : undefined;
       const urls = Array.isArray(req.body?.urls)
         ? req.body.urls.filter(
             (u: unknown): u is string => typeof u === 'string' && u.trim().length > 0,
@@ -149,7 +192,7 @@ export async function createAndStartServer(
         ? (req.body.works as DiscoveredWork[])
         : [];
 
-      if (urls.length === 0 && works.length === 0) {
+      if (!discoveryId && urls.length === 0 && works.length === 0) {
         res.status(400).json({ error: '请先解析作品列表或输入有效的抖音链接' });
         return;
       }
@@ -170,7 +213,10 @@ export async function createAndStartServer(
         }
       }
 
-      const job = await jobStore.createJob({ urls, works }, settings);
+      const job = await jobStore.createJob(
+        { discoveryId: discoveryId || undefined, selectedAwemeIds, urls, works },
+        settings,
+      );
       res.status(201).json({ job });
     } catch (err) {
       res.status(500).json({

@@ -196,6 +196,8 @@ export function App() {
   );
 
   const handleSubmitBatch = async (payload: {
+    discoveryId?: string;
+    selectedAwemeIds?: string[];
     urls?: string[];
     works?: import('./lib/types').DiscoveredWork[];
   }) => {

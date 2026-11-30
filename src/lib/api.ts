@@ -44,14 +44,46 @@ export function inspectLinksApi(rawText: string, resolveShort = true) {
   });
 }
 
+export interface DiscoveryResultPayload {
+  discoveryId: string;
+  links: ParsedLink[];
+  works: DiscoveredWork[];
+  profiles: CreatorProfileSummary[];
+  warnings: string[];
+  requiresCookie: boolean;
+}
+
+export interface DiscoverySessionResponse {
+  sessionId: string;
+  status: 'running' | 'done' | 'error';
+  discoveredCount: number;
+  videoCount: number;
+  galleryCount: number;
+  expectedTotal?: number;
+  pagesFetched: number;
+  currentLinkIndex: number;
+  totalLinks: number;
+  stageMessage: string;
+  error?: string;
+  result?: DiscoveryResultPayload;
+  updatedAt: string;
+}
+
+export function startDiscoveryApi(rawText: string, settings: BatchSettings) {
+  return requestJson<DiscoverySessionResponse>('/api/discover/start', {
+    method: 'POST',
+    body: JSON.stringify({ rawText, settings }),
+  });
+}
+
+export function getDiscoverySessionApi(sessionId: string) {
+  return requestJson<DiscoverySessionResponse>(
+    `/api/discover/${encodeURIComponent(sessionId)}`,
+  );
+}
+
 export function discoverWorksApi(rawText: string, settings: BatchSettings) {
-  return requestJson<{
-    links: ParsedLink[];
-    works: DiscoveredWork[];
-    profiles: CreatorProfileSummary[];
-    warnings: string[];
-    requiresCookie: boolean;
-  }>('/api/discover', {
+  return requestJson<DiscoveryResultPayload>('/api/discover', {
     method: 'POST',
     body: JSON.stringify({ rawText, settings }),
   });
@@ -62,7 +94,12 @@ export function listJobsApi() {
 }
 
 export function createBatchJobApi(
-  payload: { urls?: string[]; works?: DiscoveredWork[] },
+  payload: {
+    discoveryId?: string;
+    selectedAwemeIds?: string[];
+    urls?: string[];
+    works?: DiscoveredWork[];
+  },
   settings: BatchSettings,
 ) {
   return requestJson<{ job: BatchJob }>('/api/jobs', {

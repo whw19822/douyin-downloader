@@ -1056,6 +1056,12 @@ test('discoverWorksForLink supports user/self?showTab=like directly and paginate
     },
   };
 
+  const progressUpdates: Array<{
+    fetchedCount: number;
+    pagesFetched: number;
+    expectedTotal?: number;
+  }> = [];
+
   setCustomCdpSessionFactory(async () => mockSession);
   try {
     const res = await discoverWorksForLink(
@@ -1074,6 +1080,15 @@ test('discoverWorksForLink supports user/self?showTab=like directly and paginate
         modes: ['post'],
         cookieString: 'msToken=valid',
       },
+      {
+        onProgress: (u) => {
+          progressUpdates.push({
+            fetchedCount: u.fetchedCount,
+            pagesFetched: u.pagesFetched,
+            expectedTotal: u.expectedTotal,
+          });
+        },
+      },
     );
 
     assert.equal(navigatedUrl, 'https://www.douyin.com/user/self?showTab=like');
@@ -1087,6 +1102,8 @@ test('discoverWorksForLink supports user/self?showTab=like directly and paginate
       ['MS4wLjABAAAA_authorA', 'MS4wLjABAAAA_authorB'],
     );
     assert.equal(res.warnings.length, 0);
+    assert.ok(progressUpdates.some((u) => u.fetchedCount === 1 && u.expectedTotal === 2));
+    assert.ok(progressUpdates.some((u) => u.fetchedCount === 2 && u.pagesFetched === 2));
   } finally {
     setCustomCdpSessionFactory(null);
   }

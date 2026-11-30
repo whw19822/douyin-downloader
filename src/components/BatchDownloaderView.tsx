@@ -25,11 +25,13 @@ import {
   generateConfigYaml,
 } from '../lib/batchRules';
 import {
-  discoverWorksApi,
+  getDiscoverySessionApi,
   getGdriveDesktopStatusApi,
   inspectLinksApi,
+  startDiscoveryApi,
   testGdriveDesktopDestinationApi,
   type CreatorProfileSummary,
+  type DiscoverySessionResponse,
   type GoogleDriveDesktopStatusResponse,
 } from '../lib/api';
 import { getDesktopBridge } from '../lib/desktop';
@@ -47,7 +49,12 @@ interface BatchDownloaderViewProps {
   onChangeRawInput: (value: string) => void;
   settings: BatchSettings;
   onChangeSettings: (next: BatchSettings) => void;
-  onSubmitBatch: (payload: { urls?: string[]; works?: DiscoveredWork[] }) => Promise<void>;
+  onSubmitBatch: (payload: {
+    discoveryId?: string;
+    selectedAwemeIds?: string[];
+    urls?: string[];
+    works?: DiscoveredWork[];
+  }) => Promise<void>;
   submitting: boolean;
   onNotify: (message: string) => void;
 }
@@ -82,12 +89,24 @@ export function BatchDownloaderView({
   const [resolvedLinks, setResolvedLinks] = useState<ParsedLink[] | null>(null);
   const [resolving, setResolving] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [discoveryId, setDiscoveryId] = useState<string | null>(null);
+  const [discoveryProgress, setDiscoveryProgress] =
+    useState<DiscoverySessionResponse | null>(null);
   const [discoveredWorks, setDiscoveredWorks] = useState<DiscoveredWork[]>([]);
+  const [previewLimit, setPreviewLimit] = useState(100);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [profiles, setProfiles] = useState<CreatorProfileSummary[]>([]);
   const [discoveryWarnings, setDiscoveryWarnings] = useState<string[]>([]);
   const [needsCookieHint, setNeedsCookieHint] = useState(false);
   const [copiedCli, setCopiedCli] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [gdriveStatus, setGdriveStatus] =
     useState<GoogleDriveDesktopStatusResponse | null>(null);
   const [loadingGdrive, setLoadingGdrive] = useState(false);
@@ -214,12 +233,38 @@ export function BatchDownloaderView({
       return;
     }
     setDiscovering(true);
+    setDiscoveryProgress(null);
     setDiscoveryWarnings([]);
     setNeedsCookieHint(false);
     try {
-      const res = await discoverWorksApi(rawInput, settings);
+      const initial = await startDiscoveryApi(rawInput, settings);
+      if (!mountedRef.current) return;
+      setDiscoveryProgress(initial);
+
+      let latest = initial;
+      while (latest.status === 'running' && mountedRef.current) {
+        await new Promise((r) => setTimeout(r, 400));
+        if (!mountedRef.current) return;
+        latest = await getDiscoverySessionApi(initial.sessionId);
+        if (!mountedRef.current) return;
+        setDiscoveryProgress(latest);
+      }
+
+      if (!mountedRef.current) return;
+
+      if (latest.status === 'error') {
+        throw new Error(latest.error || '真实作品列表解析失败');
+      }
+
+      const res = latest.result;
+      if (!res) {
+        throw new Error('解析会话已结束但未返回结果，请重试');
+      }
+
+      setDiscoveryId(res.discoveryId);
       setResolvedLinks(res.links);
       setDiscoveredWorks(res.works);
+      setPreviewLimit(100);
       setProfiles(res.profiles);
       setDiscoveryWarnings(res.warnings);
       setNeedsCookieHint(res.requiresCookie);
@@ -237,9 +282,13 @@ export function BatchDownloaderView({
         onNotify('未解析到可下载作品，请检查链接或 Cookie 状态');
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '真实作品列表解析失败');
+      if (mountedRef.current) {
+        onNotify(err instanceof Error ? err.message : '真实作品列表解析失败');
+      }
     } finally {
-      setDiscovering(false);
+      if (mountedRef.current) {
+        setDiscovering(false);
+      }
     }
   };
 
@@ -326,7 +375,14 @@ export function BatchDownloaderView({
         onNotify('请至少勾选一个已解析的作品后再开始下载');
         return;
       }
-      await onSubmitBatch({ works: selectedWorks });
+      if (discoveryId) {
+        await onSubmitBatch({
+          discoveryId,
+          selectedAwemeIds: Array.from(selectedIds),
+        });
+      } else {
+        await onSubmitBatch({ works: selectedWorks });
+      }
       return;
     }
 
@@ -399,7 +455,10 @@ export function BatchDownloaderView({
                     type="button"
                     onClick={() => {
                       handleInputChange('');
+                      setDiscoveryId(null);
+                      setDiscoveryProgress(null);
                       setDiscoveredWorks([]);
+                      setPreviewLimit(100);
                       setProfiles([]);
                       setDiscoveryWarnings([]);
                       setNeedsCookieHint(false);
@@ -449,9 +508,67 @@ export function BatchDownloaderView({
                 ) : (
                   <Search className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
-                {discovering ? '正在分页拉取真实作品...' : '深度解析全部作品（视频 + 图文）'}
+                {discovering
+                  ? discoveryProgress && discoveryProgress.discoveredCount > 0
+                    ? discoveryProgress.expectedTotal &&
+                      discoveryProgress.expectedTotal > 0
+                      ? `正在拉取（${discoveryProgress.discoveredCount} / ${discoveryProgress.expectedTotal} 条）...`
+                      : `正在拉取（已获取 ${discoveryProgress.discoveredCount} 条）...`
+                    : '正在分页拉取真实作品...'
+                  : '深度解析全部作品（视频 + 图文）'}
               </button>
             </div>
+
+            {discovering && discoveryProgress && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/80 dark:bg-[#0B0F17] px-3.5 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
+                    {discoveryProgress.stageMessage}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    视频 {discoveryProgress.videoCount} · 图文{' '}
+                    {discoveryProgress.galleryCount}
+                    {discoveryProgress.pagesFetched > 0
+                      ? ` · 第 ${discoveryProgress.pagesFetched} 页`
+                      : ''}
+                    {discoveryProgress.expectedTotal &&
+                    discoveryProgress.expectedTotal > 0
+                      ? ` · ${Math.min(
+                          100,
+                          Math.round(
+                            (discoveryProgress.discoveredCount /
+                              discoveryProgress.expectedTotal) *
+                              100,
+                          ),
+                        )}%`
+                      : ''}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  {discoveryProgress.expectedTotal &&
+                  discoveryProgress.expectedTotal > 0 ? (
+                    <div
+                      className="h-full bg-rose-600 transition-all duration-300"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.max(
+                            4,
+                            Math.round(
+                              (discoveryProgress.discoveredCount /
+                                discoveryProgress.expectedTotal) *
+                                100,
+                            ),
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  ) : (
+                    <div className="h-full w-1/3 bg-rose-600/80 rounded-full animate-pulse" />
+                  )}
+                </div>
+              </div>
+            )}
 
             {displayedLinks.length > 0 && (
               <div className="border-t border-slate-200 dark:border-slate-800 pt-3 overflow-x-auto">
@@ -596,7 +713,7 @@ export function BatchDownloaderView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
-                      {discoveredWorks.map((work) => {
+                      {discoveredWorks.slice(0, previewLimit).map((work) => {
                         const checked = selectedIds.has(work.awemeId);
                         return (
                           <tr
@@ -618,6 +735,7 @@ export function BatchDownloaderView({
                                   <img
                                     src={`/api/media-proxy?url=${encodeURIComponent(work.coverUrl)}`}
                                     alt={work.title}
+                                    loading="lazy"
                                     referrerPolicy="no-referrer"
                                     className="w-10 h-10 rounded object-cover bg-slate-100 dark:bg-slate-800 shrink-0"
                                   />
@@ -662,6 +780,29 @@ export function BatchDownloaderView({
                       })}
                     </tbody>
                   </table>
+                  {discoveredWorks.length > previewLimit && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50/90 dark:bg-[#0D121D] border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                      <span className="tabular-nums">
+                        当前预览前 {previewLimit} / {discoveredWorks.length} 条（全选与下载作用于全部已勾选的 {selectedWorks.length} 条）
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewLimit((n) => n + 200)}
+                          className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111622] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          加载更多 (+200)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewLimit(discoveredWorks.length)}
+                          className="px-2.5 py-1 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                        >
+                          显示全部
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

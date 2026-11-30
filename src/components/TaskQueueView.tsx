@@ -56,6 +56,7 @@ export function TaskQueueView({
   const [filter, setFilter] = useState<FilterStatus>('all');
   const [query, setQuery] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [visibleItemLimits, setVisibleItemLimits] = useState<Record<string, number>>({});
 
   const toggleExpanded = (jobId: string) => {
     setExpandedIds((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
@@ -374,7 +375,17 @@ export function TaskQueueView({
                   </div>
                 )}
 
-                {expanded && job.items.length > 0 && (
+                {expanded && job.items.length > 0 && (() => {
+                  const limit = visibleItemLimits[job.jobId] ?? 100;
+                  const orderedItems =
+                    job.items.length > limit
+                      ? [
+                          ...job.items.filter((i) => i.status === 'running'),
+                          ...job.items.filter((i) => i.status !== 'running'),
+                        ]
+                      : job.items;
+                  const visibleItems = orderedItems.slice(0, limit);
+                  return (
                   <div className="border-t border-slate-200 dark:border-slate-800 overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
@@ -387,7 +398,7 @@ export function TaskQueueView({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
-                        {job.items.map((item) => {
+                        {visibleItems.map((item) => {
                           const itemMeta = ITEM_STATUS_META[item.status];
                           return (
                             <tr
@@ -446,8 +457,42 @@ export function TaskQueueView({
                         })}
                       </tbody>
                     </table>
+                    {job.items.length > limit && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 bg-slate-50/90 dark:bg-[#0D121D] border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                        <span className="tabular-nums">
+                          正在显示前 {visibleItems.length} / {job.items.length} 条（下载中条目自动置顶）
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVisibleItemLimits((prev) => ({
+                                ...prev,
+                                [job.jobId]: (prev[job.jobId] ?? 100) + 200,
+                              }))
+                            }
+                            className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111622] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            加载更多 (+200)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVisibleItemLimits((prev) => ({
+                                ...prev,
+                                [job.jobId]: job.items.length,
+                              }))
+                            }
+                            className="px-2.5 py-1 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                          >
+                            显示全部
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
+                  );
+                })()}
               </article>
             );
           })}

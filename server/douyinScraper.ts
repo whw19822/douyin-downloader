@@ -552,6 +552,15 @@ export interface DiscoveredMixSummary {
   expectedEpisodeCount?: number;
 }
 
+export interface ScrapeProgressUpdate {
+  fetchedCount: number;
+  videoCount: number;
+  galleryCount: number;
+  pagesFetched: number;
+  expectedTotal?: number;
+  stageMessage?: string;
+}
+
 interface ScrapeOptions {
   quality: VideoQuality;
   cookieString?: string;
@@ -562,6 +571,7 @@ interface ScrapeOptions {
   sourceUrl: string;
   paginate: boolean;
   target: ScrapeTarget;
+  onProgress?: (update: ScrapeProgressUpdate) => void;
 }
 
 interface PageScrapeResult {
@@ -1290,6 +1300,37 @@ async function scrapePageInSession(
   const inFlightTargetRequestIds = new Set<string>();
   const bodyTasks: Promise<void>[] = [];
 
+  const emitProgress = (stageMessage?: string) => {
+    if (!options.onProgress) return;
+    let videoCount = 0;
+    let galleryCount = 0;
+    for (const w of worksMap.values()) {
+      if (w.type === 'gallery') galleryCount += 1;
+      else videoCount += 1;
+    }
+    const expectedTotal =
+      options.target.kind === 'user_like'
+        ? profile?.favoritingCount || undefined
+        : options.target.kind === 'user_post'
+          ? profile?.awemeCount || undefined
+          : options.target.kind === 'collection'
+            ? expectedCollectionEpisodes || undefined
+            : undefined;
+    options.onProgress({
+      fetchedCount: worksMap.size,
+      videoCount,
+      galleryCount,
+      pagesFetched: targetApiPagesReceived,
+      expectedTotal:
+        options.maxItems > 0 && expectedTotal
+          ? Math.min(expectedTotal, options.maxItems)
+          : expectedTotal,
+      stageMessage,
+    });
+  };
+
+  emitProgress('正在打开抖音页面并建立会话...');
+
   const handleJsonResponse = (
     apiUrl: string,
     role: 'target' | 'profile' | 'mix_detail',
@@ -1335,6 +1376,11 @@ async function scrapePageInSession(
       if (!collectionOwnerNickname && profile.nickname) {
         collectionOwnerNickname = profile.nickname;
       }
+      emitProgress(
+        profile.nickname
+          ? `已识别账号「${profile.nickname}」，正在拉取作品列表...`
+          : undefined,
+      );
       return;
     }
 
@@ -1357,6 +1403,7 @@ async function scrapePageInSession(
       if (epCount > 0) {
         expectedCollectionEpisodes = epCount;
       }
+      emitProgress();
       return;
     }
 
@@ -1484,6 +1531,8 @@ async function scrapePageInSession(
     } else if (nonPinnedCount > 0) {
       olderThanStartDatePages = 0;
     }
+
+    emitProgress();
   };
 
   session.onEvent((method, params) => {
@@ -1944,6 +1993,7 @@ async function scrapeUserMixesViaChromium(
   secUid: string,
   settings: BatchSettings,
   sourceUrl: string,
+  onProgress?: (update: ScrapeProgressUpdate) => void,
 ): Promise<PageScrapeResult> {
   const isSelf = isSelfUserTarget(secUid);
   const expectedSecUid = isSelf ? undefined : secUid;
@@ -1980,7 +2030,8 @@ async function scrapeUserMixesViaChromium(
     let loginRequired = mixListRes.loginRequired;
     const warnings = [...mixListRes.warnings];
 
-    for (const mix of mixListRes.mixes) {
+    for (let mixIdx = 0; mixIdx < mixListRes.mixes.length; mixIdx += 1) {
+      const mix = mixListRes.mixes[mixIdx];
       if (settings.maxItemsPerMode > 0 && worksMap.size >= settings.maxItemsPerMode) {
         break;
       }
@@ -1988,6 +2039,13 @@ async function scrapeUserMixesViaChromium(
         settings.maxItemsPerMode > 0
           ? Math.max(1, settings.maxItemsPerMode - worksMap.size)
           : 0;
+      const priorCount = worksMap.size;
+      let priorVideos = 0;
+      let priorGalleries = 0;
+      for (const w of worksMap.values()) {
+        if (w.type === 'gallery') priorGalleries += 1;
+        else priorVideos += 1;
+      }
       const collectionUrl = `https://www.douyin.com/collection/${encodeURIComponent(mix.mixId)}`;
       const colRes = await scrapePageInSession(session, collectionUrl, {
         quality: settings.videoQuality,
@@ -2004,6 +2062,17 @@ async function scrapeUserMixesViaChromium(
           expectedSecUid: resolvedOwnerSecUid,
           strictAuthorFilter: true,
         },
+        onProgress: onProgress
+          ? (u) => {
+              onProgress({
+                fetchedCount: priorCount + u.fetchedCount,
+                videoCount: priorVideos + u.videoCount,
+                galleryCount: priorGalleries + u.galleryCount,
+                pagesFetched: u.pagesFetched,
+                stageMessage: `正在拉取合集 (${mixIdx + 1}/${mixListRes.mixes.length})「${mix.mixName}」...`,
+              });
+            }
+          : undefined,
       });
 
       filteredOtherAuthorCount += colRes.filteredOtherAuthorCount;
@@ -2043,6 +2112,7 @@ async function scrapeUserMixesViaChromium(
 export async function discoverWorksForLink(
   link: ParsedLink,
   settings: BatchSettings,
+  options?: { onProgress?: (update: ScrapeProgressUpdate) => void },
 ): Promise<DiscoveryResult> {
   const warnings: string[] = [];
   const resolvedUrl = link.resolvedUrl || link.originalUrl;
@@ -2184,9 +2254,35 @@ export async function discoverWorksForLink(
     let totalFilteredOtherAuthor = 0;
 
     for (const mode of activeModes) {
+      const priorCount = allWorks.size;
+      let priorVideos = 0;
+      let priorGalleries = 0;
+      for (const w of allWorks.values()) {
+        if (w.type === 'gallery') priorGalleries += 1;
+        else priorVideos += 1;
+      }
+      const modeProgress = options?.onProgress
+        ? (u: ScrapeProgressUpdate) => {
+            options.onProgress!({
+              fetchedCount: priorCount + u.fetchedCount,
+              videoCount: priorVideos + u.videoCount,
+              galleryCount: priorGalleries + u.galleryCount,
+              pagesFetched: u.pagesFetched,
+              expectedTotal:
+                activeModes.length === 1 ? u.expectedTotal : undefined,
+              stageMessage: u.stageMessage,
+            });
+          }
+        : undefined;
+
       let cdpRes: PageScrapeResult;
       if (mode === 'mix') {
-        cdpRes = await scrapeUserMixesViaChromium(secUid, settings, resolvedUrl);
+        cdpRes = await scrapeUserMixesViaChromium(
+          secUid,
+          settings,
+          resolvedUrl,
+          modeProgress,
+        );
       } else {
         const targetKind: ScrapeTargetKind =
           mode === 'like'
@@ -2215,6 +2311,7 @@ export async function discoverWorksForLink(
             expectedSecUid,
             strictAuthorFilter: targetKind === 'user_post',
           },
+          onProgress: modeProgress,
         });
       }
 
@@ -2311,6 +2408,7 @@ export async function discoverWorksForLink(
             expectedMusicId: link.targetId,
             strictAuthorFilter: false,
           },
+      onProgress: options?.onProgress,
     });
     if (cdpRes.works.length === 0) {
       warnings.push(

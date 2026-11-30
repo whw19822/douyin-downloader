@@ -268,3 +268,78 @@ test('BatchJobStore persists Google Drive Desktop settings and skips cloud-archi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('BatchJobStore caches discovered works by discoveryId so large jobs submit without huge JSON bodies', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-discovery-cache-'));
+  try {
+    const store = new BatchJobStore({ dataDir: tmpDir });
+    const fakeWorks = Array.from({ length: 5 }, (_, idx) => ({
+      awemeId: `990000000000000000${idx}`,
+      sourceUrl: `https://www.douyin.com/video/990000000000000000${idx}`,
+      type: 'video' as const,
+      mode: 'like' as const,
+      title: `作品 ${idx}`,
+      author: '作者',
+      authorId: 'u1',
+      publishDate: '2026-11-30',
+      publishTs: 0,
+      videoUrl: 'https://v3-web.douyinvod.com/demo.mp4',
+      imageUrls: [],
+      sizeBytes: 1024,
+    }));
+
+    // Seed archive so createJob skips immediately without performing network downloads
+    fs.writeFileSync(
+      path.join(tmpDir, 'state.json'),
+      JSON.stringify({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        jobs: [],
+        archive: fakeWorks.map((w) => ({
+          awemeId: w.awemeId,
+          title: w.title,
+          author: w.author,
+          authorId: w.authorId,
+          type: w.type,
+          mode: w.mode,
+          publishDate: w.publishDate,
+          downloadedAt: new Date().toISOString(),
+          quality: 'highest',
+          sizeBytes: 1024,
+          filename: w.awemeId,
+          folderName: w.awemeId,
+          sourceUrl: w.sourceUrl,
+          artifacts: ['MP4 视频'],
+          savedFiles: [],
+          filePresent: false,
+        })),
+        itemDiskFiles: {},
+        archiveDiskFiles: {},
+      }),
+    );
+
+    const reloaded = new BatchJobStore({ dataDir: tmpDir });
+    reloaded.updateSettings({ incremental: true, redownloadMissingFiles: false });
+
+    // Inject into server-side discovery cache directly as discoverFromText does
+    const discoveryId = (
+      reloaded as unknown as {
+        cacheDiscoveredWorks: (works: typeof fakeWorks) => string;
+      }
+    ).cacheDiscoveredWorks(fakeWorks);
+
+    const job = await reloaded.createJob({
+      discoveryId,
+      selectedAwemeIds: [fakeWorks[1].awemeId, fakeWorks[3].awemeId],
+    });
+
+    assert.deepEqual(
+      job.items.map((i) => i.awemeId),
+      [fakeWorks[1].awemeId, fakeWorks[3].awemeId],
+    );
+    assert.ok(job.items.every((i) => i.status === 'skipped'));
+    void store;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

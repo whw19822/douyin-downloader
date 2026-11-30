@@ -24,6 +24,7 @@ import {
 import {
   discoverWorksForLink,
   type CreatorProfileSummary,
+  type ScrapeProgressUpdate,
 } from './douyinScraper';
 import {
   downloadAwemeMediaToDisk,
@@ -155,6 +156,34 @@ function buildArtifactLabels(work: DiscoveredWork, settings: BatchSettings): str
   return list.length > 0 ? list : ['元数据 JSON'];
 }
 
+export interface DiscoveryResultPayload {
+  discoveryId: string;
+  links: ParsedLink[];
+  works: DiscoveredWork[];
+  profiles: CreatorProfileSummary[];
+  warnings: string[];
+  requiresCookie: boolean;
+}
+
+export interface DiscoverySessionState {
+  sessionId: string;
+  status: 'running' | 'done' | 'error';
+  discoveredCount: number;
+  videoCount: number;
+  galleryCount: number;
+  expectedTotal?: number;
+  pagesFetched: number;
+  currentLinkIndex: number;
+  totalLinks: number;
+  stageMessage: string;
+  error?: string;
+  result?: DiscoveryResultPayload;
+  updatedAt: string;
+}
+
+const MAX_DISCOVERY_CACHE_ENTRIES = 8;
+const MAX_DISCOVERY_SESSIONS = 16;
+
 export class BatchJobStore {
   private settings: BatchSettings = {
     ...DEFAULT_BATCH_SETTINGS,
@@ -168,6 +197,8 @@ export class BatchJobStore {
   private archiveDiskFiles = new Map<string, DownloadedFileRecord[]>();
   private jobAbortControllers = new Map<string, AbortController>();
   private cancelledJobs = new Set<string>();
+  private discoveryCache = new Map<string, DiscoveredWork[]>();
+  private discoverySessions = new Map<string, DiscoverySessionState>();
   private persistence: PersistenceStore | null = null;
   private initialized = false;
 
@@ -505,22 +536,110 @@ export class BatchJobStore {
     );
   }
 
+  private cacheDiscoveredWorks(works: DiscoveredWork[]): string {
+    const discoveryId = `disc-${crypto.randomBytes(6).toString('hex')}`;
+    this.discoveryCache.set(discoveryId, works);
+    while (this.discoveryCache.size > MAX_DISCOVERY_CACHE_ENTRIES) {
+      const oldestKey = this.discoveryCache.keys().next().value;
+      if (!oldestKey) break;
+      this.discoveryCache.delete(oldestKey);
+    }
+    return discoveryId;
+  }
+
+  getDiscoverySession(sessionId: string): DiscoverySessionState | undefined {
+    return this.discoverySessions.get(sessionId);
+  }
+
+  startDiscoverySession(
+    rawText: string,
+    overrideSettings?: Partial<BatchSettings>,
+  ): DiscoverySessionState {
+    this.ensureInitialized();
+    const sessionId = `dsess-${crypto.randomBytes(6).toString('hex')}`;
+    const state: DiscoverySessionState = {
+      sessionId,
+      status: 'running',
+      discoveredCount: 0,
+      videoCount: 0,
+      galleryCount: 0,
+      pagesFetched: 0,
+      currentLinkIndex: 0,
+      totalLinks: 0,
+      stageMessage: '正在解析链接并准备拉取作品...',
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.discoverySessions.set(sessionId, state);
+    while (this.discoverySessions.size > MAX_DISCOVERY_SESSIONS) {
+      const oldestKey = this.discoverySessions.keys().next().value;
+      if (!oldestKey) break;
+      this.discoverySessions.delete(oldestKey);
+    }
+
+    void this.discoverFromText(rawText, overrideSettings, (update) => {
+      state.discoveredCount = update.discoveredCount;
+      state.videoCount = update.videoCount;
+      state.galleryCount = update.galleryCount;
+      if (update.expectedTotal !== undefined) {
+        state.expectedTotal = update.expectedTotal;
+      }
+      state.pagesFetched = update.pagesFetched;
+      state.currentLinkIndex = update.currentLinkIndex;
+      state.totalLinks = update.totalLinks;
+      state.stageMessage = update.stageMessage;
+      state.updatedAt = new Date().toISOString();
+    })
+      .then((result) => {
+        state.status = 'done';
+        state.discoveredCount = result.works.length;
+        state.videoCount = result.works.filter((w) => w.type !== 'gallery').length;
+        state.galleryCount = result.works.filter((w) => w.type === 'gallery').length;
+        state.stageMessage = `解析完成，共获取 ${result.works.length} 条作品`;
+        state.result = result;
+        state.updatedAt = new Date().toISOString();
+      })
+      .catch((err) => {
+        state.status = 'error';
+        state.error =
+          err instanceof Error ? err.message : '深度解析抖音作品列表失败';
+        state.stageMessage = state.error;
+        state.updatedAt = new Date().toISOString();
+      });
+
+    return { ...state };
+  }
+
   async discoverFromText(
     rawText: string,
     overrideSettings?: Partial<BatchSettings>,
-  ): Promise<{
-    links: ParsedLink[];
-    works: DiscoveredWork[];
-    profiles: CreatorProfileSummary[];
-    warnings: string[];
-    requiresCookie: boolean;
-  }> {
+    onProgress?: (update: {
+      discoveredCount: number;
+      videoCount: number;
+      galleryCount: number;
+      expectedTotal?: number;
+      pagesFetched: number;
+      currentLinkIndex: number;
+      totalLinks: number;
+      stageMessage: string;
+    }) => void,
+  ): Promise<DiscoveryResultPayload> {
     this.ensureInitialized();
     const merged: BatchSettings =
       overrideSettings && Object.keys(overrideSettings).length > 0
         ? this.updateSettings(overrideSettings)
         : this.getSettings();
     const { links } = parseBatchInput(rawText);
+
+    onProgress?.({
+      discoveredCount: 0,
+      videoCount: 0,
+      galleryCount: 0,
+      pagesFetched: 0,
+      currentLinkIndex: 0,
+      totalLinks: links.length,
+      stageMessage: `正在识别 ${links.length} 条链接...`,
+    });
 
     const resolvedLinks: ParsedLink[] = await resolveParsedLinks(links, {
       cookieString: merged.cookieString,
@@ -532,9 +651,60 @@ export class BatchJobStore {
     const profiles: CreatorProfileSummary[] = [];
     const warnings: string[] = [];
     let requiresCookie = false;
+    let accumulatedPages = 0;
 
-    for (const link of resolvedLinks) {
-      const result = await discoverWorksForLink(link, merged);
+    for (let idx = 0; idx < resolvedLinks.length; idx += 1) {
+      const link = resolvedLinks[idx];
+      const priorTotal = worksMap.size;
+      let priorVideos = 0;
+      let priorGalleries = 0;
+      for (const w of worksMap.values()) {
+        if (w.type === 'gallery') priorGalleries += 1;
+        else priorVideos += 1;
+      }
+      let linkPages = 0;
+
+      onProgress?.({
+        discoveredCount: priorTotal,
+        videoCount: priorVideos,
+        galleryCount: priorGalleries,
+        pagesFetched: accumulatedPages,
+        currentLinkIndex: idx + 1,
+        totalLinks: resolvedLinks.length,
+        stageMessage: `正在拉取第 ${idx + 1}/${resolvedLinks.length} 条链接（${link.label}）...`,
+      });
+
+      const handleLinkProgress = (u: ScrapeProgressUpdate) => {
+        linkPages = Math.max(linkPages, u.pagesFetched);
+        const totalNow = priorTotal + u.fetchedCount;
+        const pageNow = accumulatedPages + linkPages;
+        const expectedTotal =
+          resolvedLinks.length === 1 ? u.expectedTotal : undefined;
+        const countLabel =
+          expectedTotal && expectedTotal > 0
+            ? `${totalNow} / ${expectedTotal} 条`
+            : `${totalNow} 条`;
+        const stageMessage =
+          u.stageMessage ||
+          (pageNow > 0
+            ? `正在分页拉取作品：已获取 ${countLabel}（第 ${pageNow} 页）`
+            : `正在拉取作品：已获取 ${countLabel}`);
+        onProgress?.({
+          discoveredCount: totalNow,
+          videoCount: priorVideos + u.videoCount,
+          galleryCount: priorGalleries + u.galleryCount,
+          expectedTotal,
+          pagesFetched: pageNow,
+          currentLinkIndex: idx + 1,
+          totalLinks: resolvedLinks.length,
+          stageMessage,
+        });
+      };
+
+      const result = await discoverWorksForLink(link, merged, {
+        onProgress: onProgress ? handleLinkProgress : undefined,
+      });
+      accumulatedPages += linkPages;
       if (result.profile) profiles.push(result.profile);
       if (result.requiresCookie) requiresCookie = true;
       warnings.push(...result.warnings);
@@ -545,9 +715,13 @@ export class BatchJobStore {
       }
     }
 
+    const works = Array.from(worksMap.values());
+    const discoveryId = this.cacheDiscoveredWorks(works);
+
     return {
+      discoveryId,
       links: resolvedLinks,
-      works: Array.from(worksMap.values()),
+      works,
       profiles,
       warnings,
       requiresCookie,
@@ -556,6 +730,8 @@ export class BatchJobStore {
 
   async createJob(
     input: {
+      discoveryId?: string;
+      selectedAwemeIds?: string[];
       urls?: string[];
       works?: DiscoveredWork[];
     },
@@ -590,7 +766,24 @@ export class BatchJobStore {
     const warnings: string[] = [];
     const sourceUrls: string[] = Array.isArray(input.urls) ? input.urls : [];
 
-    if (Array.isArray(input.works) && input.works.length > 0) {
+    if (typeof input.discoveryId === 'string' && input.discoveryId.trim()) {
+      const cached = this.discoveryCache.get(input.discoveryId.trim());
+      if (cached && cached.length > 0) {
+        if (
+          Array.isArray(input.selectedAwemeIds) &&
+          input.selectedAwemeIds.length > 0
+        ) {
+          const idSet = new Set(input.selectedAwemeIds);
+          discoveredWorks = cached.filter((w) => idSet.has(w.awemeId));
+        } else {
+          discoveredWorks = cached;
+        }
+      } else if (Array.isArray(input.works) && input.works.length > 0) {
+        discoveredWorks = input.works;
+      } else {
+        throw new Error('解析缓存已过期，请重新点击「深度解析全部作品」后再开始下载');
+      }
+    } else if (Array.isArray(input.works) && input.works.length > 0) {
       discoveredWorks = input.works;
     } else if (sourceUrls.length > 0) {
       const discovery = await this.discoverFromText(sourceUrls.join('\n'), merged);
