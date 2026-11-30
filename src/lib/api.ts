@@ -131,6 +131,58 @@ export function updatePreferencesApi(preferences: Partial<UiPreferences>) {
   });
 }
 
+export interface RcloneRemoteInfo {
+  name: string;
+  type: string;
+}
+
+export interface RcloneStatusResponse {
+  installed: boolean;
+  binaryPath?: string;
+  version?: string;
+  remotes: RcloneRemoteInfo[];
+  error?: string;
+}
+
+export interface RcloneTestResponse {
+  ok: boolean;
+  message: string;
+  binaryPath?: string;
+  normalizedRemote?: string;
+  totalBytes?: number;
+  usedBytes?: number;
+  freeBytes?: number;
+}
+
+export function getRcloneStatusApi(binaryPath?: string) {
+  const qs = binaryPath?.trim()
+    ? `?binaryPath=${encodeURIComponent(binaryPath.trim())}`
+    : '';
+  return requestJson<RcloneStatusResponse>(`/api/rclone/status${qs}`);
+}
+
+export async function testRcloneDestinationApi(payload: {
+  rcloneRemote: string;
+  rcloneBinaryPath?: string;
+  proxyUrl?: string;
+}): Promise<RcloneTestResponse> {
+  const res = await fetch('/api/rclone/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as Partial<RcloneTestResponse>;
+  return {
+    ok: Boolean(data.ok),
+    message: data.message || (res.ok ? '连接成功' : `测试失败 (${res.status})`),
+    binaryPath: data.binaryPath,
+    normalizedRemote: data.normalizedRemote,
+    totalBytes: data.totalBytes,
+    usedBytes: data.usedBytes,
+    freeBytes: data.freeBytes,
+  };
+}
+
 export function getHotBoardApi(forceRefresh = false) {
   return requestJson<{
     items: HotBoardItem[];

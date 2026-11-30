@@ -312,12 +312,25 @@ export function HotAndSettingsView({
           <div className="space-y-2">
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                每个作品单独建文件夹（关闭则所有作品平铺在作者文件夹内）
+                每个作品单独建文件夹（关闭则所有作品平铺在对应大文件夹内）
               </span>
               <input
                 type="checkbox"
                 checked={draft.folderStyle}
                 onChange={(e) => setDraft({ ...draft, folderStyle: e.target.checked })}
+                className="w-4 h-4 rounded accent-rose-600 shrink-0"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                喜欢列表统一存入「我的喜欢」文件夹（不按作者分目录）
+              </span>
+              <input
+                type="checkbox"
+                checked={draft.flattenLikesToSingleFolder}
+                onChange={(e) =>
+                  setDraft({ ...draft, flattenLikesToSingleFolder: e.target.checked })
+                }
                 className="w-4 h-4 rounded accent-rose-600 shrink-0"
               />
             </label>
@@ -407,6 +420,71 @@ export function HotAndSettingsView({
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
               />
             </div>
+          </div>
+
+          <div className="space-y-3 border-t border-slate-200 dark:border-slate-800 pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Google Drive / rclone 云盘直传配置
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {draft.storageTarget === 'rclone' ? '已启用云盘直传' : '当前为本地保存'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="settings-rclone-remote"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  rclone 云盘目标路径
+                </label>
+                <input
+                  id="settings-rclone-remote"
+                  type="text"
+                  placeholder="gdrive:DouyinBackup"
+                  value={draft.rcloneRemote}
+                  onChange={(e) =>
+                    setDraft({ ...draft, rcloneRemote: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="settings-rclone-bin"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  rclone 可执行文件路径（留空自动检测）
+                </label>
+                <input
+                  id="settings-rclone-bin"
+                  type="text"
+                  placeholder="/opt/homebrew/bin/rclone"
+                  value={draft.rcloneBinaryPath}
+                  onChange={(e) =>
+                    setDraft({ ...draft, rcloneBinaryPath: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span className="text-xs text-slate-700 dark:text-slate-300">
+                云盘上传成功后自动删除本地临时文件（节省磁盘空间）
+              </span>
+              <input
+                type="checkbox"
+                checked={draft.rcloneDeleteLocalAfterUpload}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    rcloneDeleteLocalAfterUpload: e.target.checked,
+                  })
+                }
+                className="w-4 h-4 rounded accent-rose-600 shrink-0"
+              />
+            </label>
           </div>
 
           <div className="space-y-1.5">

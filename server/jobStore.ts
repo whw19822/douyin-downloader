@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   generateConfigYaml,
@@ -28,6 +29,10 @@ import {
   downloadAwemeMediaToDisk,
   type DownloadedFileRecord,
 } from './mediaDownloader';
+import {
+  normalizeRcloneDestination,
+  uploadFilesToRclone,
+} from './rcloneUploader';
 import { PersistenceStore, resolveDefaultDataDir } from './persistence';
 
 const MAX_PERSISTED_JOBS = 200;
@@ -85,6 +90,19 @@ function normalizeSettings(
     endDate: typeof merged.endDate === 'string' ? merged.endDate : '',
     cookieString: typeof merged.cookieString === 'string' ? merged.cookieString : '',
     proxyUrl: typeof merged.proxyUrl === 'string' ? merged.proxyUrl : '',
+    storageTarget: merged.storageTarget === 'rclone' ? 'rclone' : 'local',
+    rcloneBinaryPath:
+      typeof merged.rcloneBinaryPath === 'string' ? merged.rcloneBinaryPath.trim() : '',
+    rcloneRemote:
+      typeof merged.rcloneRemote === 'string' ? merged.rcloneRemote.trim() : '',
+    rcloneDeleteLocalAfterUpload:
+      typeof merged.rcloneDeleteLocalAfterUpload === 'boolean'
+        ? merged.rcloneDeleteLocalAfterUpload
+        : base.rcloneDeleteLocalAfterUpload,
+    flattenLikesToSingleFolder:
+      typeof merged.flattenLikesToSingleFolder === 'boolean'
+        ? merged.flattenLikesToSingleFolder
+        : base.flattenLikesToSingleFolder,
   };
 }
 
@@ -541,6 +559,13 @@ export class BatchJobStore {
         ? this.updateSettings(overrideSettings)
         : this.getSettings();
 
+    if (merged.storageTarget === 'rclone') {
+      const check = normalizeRcloneDestination(merged.rcloneRemote);
+      if (!check.valid) {
+        throw new Error(check.error || '请先配置有效的 rclone 云盘目标路径（例如 gdrive:DouyinBackup）');
+      }
+    }
+
     const jobId = `job-${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     let discoveredWorks: DiscoveredWork[] = [];
@@ -562,11 +587,14 @@ export class BatchJobStore {
       const hasFileOnDisk =
         Boolean(archived?.filePresent) &&
         existingDiskFiles.some((f) => fs.existsSync(f.absolutePath));
+      const hasCloudBackup =
+        Array.isArray(archived?.remotePaths) && archived!.remotePaths!.length > 0;
 
       const skip = shouldSkipIncremental(work.awemeId, archivedIds, {
         incremental: merged.incremental,
         redownloadMissingFiles: merged.redownloadMissingFiles,
-        fileExistsOnDisk: hasFileOnDisk,
+        fileExistsOnDisk:
+          hasFileOnDisk || (merged.storageTarget === 'rclone' && hasCloudBackup),
       });
 
       const filename = renderNamingTemplate(merged.filenameTemplate, {
@@ -615,8 +643,12 @@ export class BatchJobStore {
         message: skip
           ? hasFileOnDisk
             ? '增量去重命中，本地文件已完整存在'
-            : '增量去重命中，已存档案自动跳过（本地文件缺失）'
-          : '等待并发队列下载媒体文件',
+            : hasCloudBackup
+              ? '增量去重命中，已上传至云盘档案（自动跳过）'
+              : '增量去重命中，已存档案自动跳过（本地文件缺失）'
+          : merged.storageTarget === 'rclone'
+            ? '等待并发队列下载并上传至云盘'
+            : '等待并发队列下载媒体文件',
         upstreamStatus: 'live',
         mediaUrl: work.videoUrl,
         videoUri: work.videoUri,
@@ -639,6 +671,7 @@ export class BatchJobStore {
                 sizeBytes: f.sizeBytes,
               }))
             : [],
+        remotePaths: skip && hasCloudBackup ? archived?.remotePaths : undefined,
         downloadReady: skip && hasFileOnDisk,
         updatedAt: now,
       };
@@ -775,8 +808,19 @@ export class BatchJobStore {
     const maxAttempts = Math.max(1, settings.retryTimes + 1);
     let lastError = '下载失败';
 
+    const useRclone = settings.storageTarget === 'rclone';
+    const useTempStaging = useRclone && settings.rcloneDeleteLocalAfterUpload;
+
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (signal.aborted || this.cancelledJobs.has(job.jobId)) return;
+      const tempStagingDir = useTempStaging
+        ? path.join(
+            os.tmpdir(),
+            'douyin-rclone-stage',
+            job.jobId,
+            `${item.itemId}-a${attempt}`,
+          )
+        : undefined;
       try {
         const result = await downloadAwemeMediaToDisk(
           {
@@ -805,8 +849,10 @@ export class BatchJobStore {
           settings,
           {
             signal,
+            rootDirOverride: tempStagingDir,
+            mode: item.mode,
             onProgress: (percent, message) => {
-              item.progress = percent;
+              item.progress = useRclone ? Math.min(89, Math.round(percent * 0.89)) : percent;
               item.message = message;
               item.updatedAt = new Date().toISOString();
               this.refreshJobSummary(job);
@@ -814,15 +860,44 @@ export class BatchJobStore {
           },
         );
 
-        this.itemDiskFiles.set(`${job.jobId}:${item.itemId}`, result.files);
-        this.archiveDiskFiles.set(item.awemeId, result.files);
+        let remotePaths: string[] | undefined;
+        let localRetained = true;
 
-        const savedMeta = result.files.map((f) => ({
-          kind: f.kind,
-          filename: f.filename,
-          relativePath: f.relativePath,
-          sizeBytes: f.sizeBytes,
-        }));
+        if (useRclone) {
+          const uploadRes = await uploadFilesToRclone(result.files, {
+            remoteBase: settings.rcloneRemote,
+            deleteLocalAfterUpload: settings.rcloneDeleteLocalAfterUpload,
+            customBinaryPath: settings.rcloneBinaryPath,
+            proxyUrl: settings.proxyUrl,
+            stagingRootToClean: tempStagingDir,
+            signal,
+            onProgress: (percent, message) => {
+              item.progress = percent;
+              item.message = message;
+              item.updatedAt = new Date().toISOString();
+              this.refreshJobSummary(job);
+            },
+          });
+          remotePaths = uploadRes.remotePaths;
+          localRetained = !settings.rcloneDeleteLocalAfterUpload;
+        }
+
+        if (localRetained) {
+          this.itemDiskFiles.set(`${job.jobId}:${item.itemId}`, result.files);
+          this.archiveDiskFiles.set(item.awemeId, result.files);
+        } else {
+          this.itemDiskFiles.delete(`${job.jobId}:${item.itemId}`);
+          this.archiveDiskFiles.delete(item.awemeId);
+        }
+
+        const savedMeta = localRetained
+          ? result.files.map((f) => ({
+              kind: f.kind,
+              filename: f.filename,
+              relativePath: f.relativePath,
+              sizeBytes: f.sizeBytes,
+            }))
+          : [];
 
         const relOutputDir = path.relative(process.cwd(), result.outputDir);
         const displayOutputDir =
@@ -832,10 +907,15 @@ export class BatchJobStore {
 
         item.sizeBytes = result.totalBytes;
         item.savedFiles = savedMeta;
-        item.downloadReady = result.files.length > 0;
+        item.remotePaths = remotePaths;
+        item.downloadReady = localRetained && result.files.length > 0;
         item.status = 'success';
         item.progress = 100;
-        item.message = `已真实下载 ${result.files.length} 个文件至 ${displayOutputDir}`;
+        item.message = useRclone
+          ? localRetained
+            ? `已上传 ${remotePaths?.length || result.files.length} 个文件至 ${settings.rcloneRemote}（保留本地副本）`
+            : `已上传 ${remotePaths?.length || result.files.length} 个文件至 ${settings.rcloneRemote}（已清理本地缓存）`
+          : `已真实下载 ${result.files.length} 个文件至 ${displayOutputDir}`;
         item.updatedAt = new Date().toISOString();
 
         this.archive.set(item.awemeId, {
@@ -854,13 +934,17 @@ export class BatchJobStore {
           sourceUrl: item.sourceUrl,
           artifacts: item.artifacts,
           savedFiles: savedMeta,
-          filePresent: true,
+          remotePaths,
+          filePresent: localRetained,
         });
 
         this.refreshJobSummary(job);
         this.persistStateNow();
         return;
       } catch (err) {
+        if (tempStagingDir) {
+          fs.rmSync(tempStagingDir, { recursive: true, force: true });
+        }
         lastError = err instanceof Error ? err.message : 'CDN 下载异常';
         if (attempt < maxAttempts && !signal.aborted) {
           item.retries = attempt;

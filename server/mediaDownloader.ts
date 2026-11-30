@@ -7,7 +7,7 @@ import { ZipArchive } from 'archiver';
 import type { Response } from 'express';
 import { sanitizeFilename } from '../src/lib/naming';
 import type { ParsedAwemeMedia } from '../src/lib/douyinParser';
-import type { BatchSettings } from '../src/lib/types';
+import type { BatchSettings, DownloadMode } from '../src/lib/types';
 import { DEFAULT_XBOGUS_UA, generateXBogus } from './xbogus';
 
 const DOWNLOAD_USER_AGENT =
@@ -335,20 +335,29 @@ export function resolveMediaOutputLocation(
   media: Pick<ParsedAwemeMedia, 'awemeId' | 'author' | 'authorId'>,
   baseFilename: string,
   folderName: string,
-  settings: Pick<BatchSettings, 'downloadPath' | 'authorDir' | 'folderStyle'>,
+  settings: Pick<
+    BatchSettings,
+    'downloadPath' | 'authorDir' | 'folderStyle' | 'flattenLikesToSingleFolder'
+  >,
+  options?: string | { rootDirOverride?: string; mode?: DownloadMode },
 ): { rootDir: string; authorFolder: string; itemDir: string; safeStem: string } {
-  const rootDir = resolveSafeDownloadRoot(settings.downloadPath);
-  const authorFolder = buildAuthorFolderName(
-    media.author,
-    media.authorId,
-    settings.authorDir,
-  );
+  const rootDirOverride =
+    typeof options === 'string' ? options : options?.rootDirOverride;
+  const mode = typeof options === 'object' ? options?.mode : undefined;
+
+  const rootDir = rootDirOverride
+    ? path.resolve(rootDirOverride)
+    : resolveSafeDownloadRoot(settings.downloadPath);
+  const authorFolder =
+    mode === 'like' && settings.flattenLikesToSingleFolder
+      ? '我的喜欢'
+      : buildAuthorFolderName(media.author, media.authorId, settings.authorDir);
   const itemDir = settings.folderStyle
     ? path.join(rootDir, authorFolder, sanitizeFilename(folderName, 80))
     : path.join(rootDir, authorFolder);
 
   let safeStem = sanitizeFilename(baseFilename, 80);
-  // When flattening all works directly into the author folder, ensure awemeId stays
+  // When flattening all works directly into a shared folder, ensure awemeId stays
   // in the filename stem so works with identical long titles never overwrite each other.
   if (!settings.folderStyle && media.awemeId && !safeStem.includes(media.awemeId)) {
     const suffix = `_${sanitizeFilename(media.awemeId, 32)}`;
@@ -367,6 +376,8 @@ export async function downloadAwemeMediaToDisk(
   options: {
     onProgress?: (percent: number, message: string) => void;
     signal?: AbortSignal;
+    rootDirOverride?: string;
+    mode?: DownloadMode;
   } = {},
 ): Promise<MediaDownloadResult> {
   const { rootDir, itemDir, safeStem } = resolveMediaOutputLocation(
@@ -374,6 +385,10 @@ export async function downloadAwemeMediaToDisk(
     baseFilename,
     folderName,
     settings,
+    {
+      rootDirOverride: options.rootDirOverride,
+      mode: options.mode,
+    },
   );
 
   await fsp.mkdir(itemDir, { recursive: true });

@@ -608,13 +608,20 @@ export function getApiQueryParam(apiUrl: string, keys: string[]): string | undef
   return undefined;
 }
 
+export function isSelfUserTarget(secUid?: string): boolean {
+  return (secUid || '').trim().toLowerCase() === 'self';
+}
+
 export function classifyDouyinApiUrl(
   apiUrl: string,
   target: ScrapeTarget,
 ): 'target' | 'profile' | 'mix_detail' | 'ignore' {
   if (!apiUrl) return 'ignore';
 
-  if (apiUrl.includes('/aweme/v1/web/user/profile/other')) {
+  if (
+    apiUrl.includes('/aweme/v1/web/user/profile/other') ||
+    apiUrl.includes('/aweme/v1/web/user/profile/self')
+  ) {
     if (
       target.kind === 'user_post' ||
       target.kind === 'user_like' ||
@@ -1545,21 +1552,33 @@ async function scrapePageInSession(
     await session.send('Page.navigate', { url: targetUrl });
 
     if (tabToClick) {
-      // Wait for user homepage tabs/profile to hydrate before clicking the target tab
+      const hasShowTabHint = targetUrl.includes('showTab=');
       const hydrateDeadline = Date.now() + 6_000;
+      const waitBeforeFallbackClickUntil = hasShowTabHint ? Date.now() + 1_600 : 0;
       let clicked = false;
       while (Date.now() < hydrateDeadline) {
         await sleep(300);
         await flushBodyTasks();
-        if (loginRequired || targetApiPagesReceived > 0) {
+        if (
+          loginRequired ||
+          targetApiPagesReceived > 0 ||
+          inFlightTargetRequestIds.size > 0
+        ) {
           clicked = true;
           break;
         }
         await dismissBlockingModals(session);
-        clicked = await clickUserHomepageTab(session, tabToClick);
-        if (clicked) break;
+        if (Date.now() >= waitBeforeFallbackClickUntil) {
+          clicked = await clickUserHomepageTab(session, tabToClick);
+          if (clicked) break;
+        }
       }
-      if (!clicked && !loginRequired && targetApiPagesReceived === 0) {
+      if (
+        !clicked &&
+        !loginRequired &&
+        targetApiPagesReceived === 0 &&
+        inFlightTargetRequestIds.size === 0
+      ) {
         await dismissBlockingModals(session);
         await clickUserHomepageTab(session, tabToClick);
       }
@@ -1926,6 +1945,8 @@ async function scrapeUserMixesViaChromium(
   settings: BatchSettings,
   sourceUrl: string,
 ): Promise<PageScrapeResult> {
+  const isSelf = isSelfUserTarget(secUid);
+  const expectedSecUid = isSelf ? undefined : secUid;
   const session = await openCdpSession();
   try {
     await prepareCdpSession(session, settings.cookieString);
@@ -1944,11 +1965,14 @@ async function scrapeUserMixesViaChromium(
         paginate: true,
         target: {
           kind: 'user_mix_list',
-          expectedSecUid: secUid,
+          expectedSecUid,
           strictAuthorFilter: true,
         },
       },
     );
+
+    const resolvedOwnerSecUid =
+      expectedSecUid || mixListRes.profile?.secUid || undefined;
 
     const worksMap = new Map<string, DiscoveredWork>();
     let filteredOtherAuthorCount = mixListRes.filteredOtherAuthorCount;
@@ -1977,7 +2001,7 @@ async function scrapeUserMixesViaChromium(
         target: {
           kind: 'collection',
           expectedMixId: mix.mixId,
-          expectedSecUid: secUid,
+          expectedSecUid: resolvedOwnerSecUid,
           strictAuthorFilter: true,
         },
       });
@@ -2129,9 +2153,31 @@ export async function discoverWorksForLink(
       return { works: [], warnings: [`无法从主页链接中提取 sec_uid: ${resolvedUrl}`] };
     }
 
-    const quickProfile = await fetchUserProfileInfo(secUid, settings.cookieString);
-    const activeModes: DownloadMode[] =
-      settings.modes.length > 0 ? settings.modes : ['post'];
+    const isSelf = isSelfUserTarget(secUid);
+    const expectedSecUid = isSelf ? undefined : secUid;
+    const quickProfile = isSelf
+      ? null
+      : await fetchUserProfileInfo(secUid, settings.cookieString);
+
+    let activeModes: DownloadMode[] =
+      settings.modes.length > 0 ? [...settings.modes] : ['post'];
+    // Honor explicit ?showTab=like or ?showTab=favorite_collection hints on pasted user URLs
+    // when user left the mode at default ['post'] (e.g. pasting douyin.com/user/self?showTab=like).
+    const showTabParam = getApiQueryParam(resolvedUrl, ['showTab'])?.toLowerCase();
+    if (
+      showTabParam === 'like' &&
+      activeModes.length === 1 &&
+      activeModes[0] === 'post'
+    ) {
+      activeModes = ['like'];
+    } else if (
+      showTabParam === 'favorite_collection' &&
+      activeModes.length === 1 &&
+      activeModes[0] === 'post'
+    ) {
+      activeModes = ['collect'];
+    }
+
     const allWorks = new Map<string, DiscoveredWork>();
     let finalProfile = quickProfile || undefined;
     let requiresCookie = false;
@@ -2148,24 +2194,28 @@ export async function discoverWorksForLink(
             : mode === 'collect'
               ? 'user_collect'
               : 'user_post';
-        cdpRes = await scrapePageViaChromium(
-          `https://www.douyin.com/user/${encodeURIComponent(secUid)}`,
-          {
-            quality: settings.videoQuality,
-            cookieString: settings.cookieString,
-            mode,
-            maxItems: settings.maxItemsPerMode,
-            startDate: settings.startDate,
-            endDate: settings.endDate,
-            sourceUrl: resolvedUrl,
-            paginate: true,
-            target: {
-              kind: targetKind,
-              expectedSecUid: secUid,
-              strictAuthorFilter: targetKind === 'user_post',
-            },
+        const baseUserUrl = `https://www.douyin.com/user/${encodeURIComponent(secUid)}`;
+        const navUrl =
+          mode === 'like'
+            ? `${baseUserUrl}?showTab=like`
+            : mode === 'collect'
+              ? `${baseUserUrl}?showTab=favorite_collection`
+              : baseUserUrl;
+        cdpRes = await scrapePageViaChromium(navUrl, {
+          quality: settings.videoQuality,
+          cookieString: settings.cookieString,
+          mode,
+          maxItems: settings.maxItemsPerMode,
+          startDate: settings.startDate,
+          endDate: settings.endDate,
+          sourceUrl: resolvedUrl,
+          paginate: true,
+          target: {
+            kind: targetKind,
+            expectedSecUid,
+            strictAuthorFilter: targetKind === 'user_post',
           },
-        );
+        });
       }
 
       if (cdpRes.profile && cdpRes.profile.nickname) {
@@ -2185,17 +2235,24 @@ export async function discoverWorksForLink(
     const works = Array.from(allWorks.values());
     const videoCount = works.filter((w) => w.type === 'video').length;
     const galleryCount = works.filter((w) => w.type === 'gallery').length;
-    const totalExpected = finalProfile?.awemeCount || 0;
-    const authorLabel = finalProfile?.nickname || secUid.slice(-8);
+    const isLikeOnly = activeModes.length === 1 && activeModes[0] === 'like';
+    const totalExpected = isLikeOnly
+      ? finalProfile?.favoritingCount || 0
+      : finalProfile?.awemeCount || 0;
+    const authorLabel = finalProfile?.nickname || (isSelf ? '当前登录账号' : secUid.slice(-8));
 
     if (works.length === 0) {
       if (requiresCookie || !settings.cookieString.trim()) {
         warnings.push(
-          `已识别博主「${authorLabel}」（主页共 ${totalExpected || '若干'} 个作品），但抖音对未登录/失效 Cookie 的主页列表接口返回了空内容。请粘贴你浏览器中的抖音 Cookie 后重新解析，即可完整分页获取全部视频与图文。`,
+          isLikeOnly
+            ? `未能获取「${authorLabel}」的喜欢列表，抖音对未登录/失效 Cookie 的点赞列表接口返回了空内容。请粘贴浏览器中的抖音 Cookie 后重新解析。`
+            : `已识别博主「${authorLabel}」（主页共 ${totalExpected || '若干'} 个作品），但抖音对未登录/失效 Cookie 的主页列表接口返回了空内容。请粘贴你浏览器中的抖音 Cookie 后重新解析，即可完整分页获取全部视频与图文。`,
         );
       } else {
         warnings.push(
-          `未能从博主「${authorLabel}」主页获取到作品，请检查 Cookie 是否已过期、账号是否设为私密，或稍后重试。`,
+          isLikeOnly
+            ? `未能从「${authorLabel}」获取到喜欢的作品，请确认 Cookie 有效且该账号的「喜欢」列表未设为私密（下载自己的喜欢需使用本人 Cookie）。`
+            : `未能从博主「${authorLabel}」主页获取到作品，请检查 Cookie 是否已过期、账号是否设为私密，或稍后重试。`,
         );
       }
     } else if (
@@ -2210,6 +2267,15 @@ export async function discoverWorksForLink(
           : '';
       warnings.push(
         `博主「${authorLabel}」主页标称 ${totalExpected} 个作品，本次共解析到 ${works.length} 个（视频 ${videoCount} / 图文 ${galleryCount}）${filterNote}。部分作品可能因日期筛选、私密/仅互关状态或风控分页上限未返回。`,
+      );
+    } else if (
+      isLikeOnly &&
+      totalExpected > 0 &&
+      works.length < totalExpected &&
+      settings.maxItemsPerMode === 0
+    ) {
+      warnings.push(
+        `「${authorLabel}」标称共 ${totalExpected} 个喜欢作品，本次解析到 ${works.length} 个（视频 ${videoCount} / 图文 ${galleryCount}）。部分已赞作品可能已被原作者删除、设为私密或被日期筛选过滤。`,
       );
     }
 

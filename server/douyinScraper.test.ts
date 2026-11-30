@@ -964,3 +964,130 @@ test('discoverWorksForLink keeps other authors in user like mode while ignoring 
     setCustomCdpSessionFactory(null);
   }
 });
+
+test('discoverWorksForLink supports user/self?showTab=like directly and paginates liked works from any author', async () => {
+  const listeners: Array<(method: string, params: Record<string, unknown>) => void> = [];
+  const bodies = new Map<string, string>();
+  let navigatedUrl = '';
+  let page = 0;
+
+  const emitResponse = (reqId: string, url: string, payload: unknown) => {
+    bodies.set(reqId, JSON.stringify(payload));
+    for (const listener of listeners) {
+      listener('Network.requestWillBeSent', { requestId: reqId, request: { url } });
+      listener('Network.responseReceived', {
+        requestId: reqId,
+        response: { url, status: 200 },
+      });
+      listener('Network.loadingFinished', { requestId: reqId });
+    }
+  };
+
+  const mockSession: CdpSession = {
+    onEvent(handler) {
+      listeners.push(handler);
+    },
+    async send(method, params = {}) {
+      if (method === 'Page.navigate') {
+        navigatedUrl = String(params.url || '');
+        setTimeout(() => {
+          emitResponse(
+            'req-self-profile',
+            'https://www.douyin.com/aweme/v1/web/user/profile/self/?aid=6383',
+            {
+              status_code: 0,
+              user: {
+                nickname: '我自己的号',
+                sec_uid: 'MS4wLjABAAAA_real_self_uid',
+                aweme_count: 5,
+                favoriting_count: 2,
+              },
+            },
+          );
+          page = 1;
+          emitResponse(
+            'req-self-fav-1',
+            'https://www.douyin.com/aweme/v1/web/aweme/favorite/?sec_user_id=MS4wLjABAAAA_real_self_uid&max_cursor=0',
+            {
+              status_code: 0,
+              has_more: 1,
+              max_cursor: 2001,
+              aweme_list: [
+                makeRawAweme({
+                  aweme_id: '8100001',
+                  author: { nickname: '喜欢的作者A', sec_uid: 'MS4wLjABAAAA_authorA' },
+                }),
+              ],
+            },
+          );
+        }, 10);
+        return {};
+      }
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+        if (page === 1) {
+          page = 2;
+          setTimeout(() => {
+            emitResponse(
+              'req-self-fav-2',
+              'https://www.douyin.com/aweme/v1/web/aweme/favorite/?sec_user_id=MS4wLjABAAAA_real_self_uid&max_cursor=2001',
+              {
+                status_code: 0,
+                has_more: 0,
+                max_cursor: 0,
+                aweme_list: [
+                  makeRawAweme({
+                    aweme_id: '8100002',
+                    author: { nickname: '喜欢的作者B', sec_uid: 'MS4wLjABAAAA_authorB' },
+                  }),
+                ],
+              },
+            );
+          }, 10);
+        }
+        return {};
+      }
+      if (method === 'Network.getResponseBody') {
+        return { body: bodies.get(String(params.requestId || '')) || '' };
+      }
+      return {};
+    },
+    close() {
+      // noop
+    },
+  };
+
+  setCustomCdpSessionFactory(async () => mockSession);
+  try {
+    const res = await discoverWorksForLink(
+      {
+        id: 'link-user-self-like',
+        originalUrl: 'https://www.douyin.com/user/self?showTab=like',
+        resolvedUrl: 'https://www.douyin.com/user/self?showTab=like',
+        type: 'user',
+        label: '博主主页',
+        targetId: 'self',
+        supported: true,
+      },
+      {
+        ...DEFAULT_BATCH_SETTINGS,
+        // Even if user forgot to switch away from default ['post'], ?showTab=like auto-activates like mode
+        modes: ['post'],
+        cookieString: 'msToken=valid',
+      },
+    );
+
+    assert.equal(navigatedUrl, 'https://www.douyin.com/user/self?showTab=like');
+    assert.equal(res.profile?.nickname, '我自己的号');
+    assert.deepEqual(
+      res.works.map((w) => w.awemeId),
+      ['8100001', '8100002'],
+    );
+    assert.deepEqual(
+      res.works.map((w) => w.authorId),
+      ['MS4wLjABAAAA_authorA', 'MS4wLjABAAAA_authorB'],
+    );
+    assert.equal(res.warnings.length, 0);
+  } finally {
+    setCustomCdpSessionFactory(null);
+  }
+});

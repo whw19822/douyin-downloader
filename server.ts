@@ -15,6 +15,10 @@ import {
 } from './server/douyinScraper';
 import { jobStore } from './server/jobStore';
 import { isAllowedMediaHost, streamFilesAsZip } from './server/mediaDownloader';
+import {
+  inspectRcloneStatus,
+  testRcloneDestination,
+} from './server/rcloneUploader';
 import type {
   BatchSettings,
   DiscoveredWork,
@@ -398,6 +402,35 @@ export async function createAndStartServer(
     const body = (req.body || {}) as Partial<UiPreferences>;
     const updated = jobStore.updatePreferences(body);
     res.json({ preferences: updated });
+  });
+
+  app.get('/api/rclone/status', async (req, res) => {
+    const settings = jobStore.getSettings();
+    const customPath =
+      typeof req.query.binaryPath === 'string' && req.query.binaryPath.trim()
+        ? req.query.binaryPath.trim()
+        : settings.rcloneBinaryPath;
+    const status = await inspectRcloneStatus(customPath);
+    res.json(status);
+  });
+
+  app.post('/api/rclone/test', async (req, res) => {
+    const settings = jobStore.getSettings();
+    const remote =
+      typeof req.body?.rcloneRemote === 'string'
+        ? req.body.rcloneRemote
+        : settings.rcloneRemote;
+    const binaryPath =
+      typeof req.body?.rcloneBinaryPath === 'string'
+        ? req.body.rcloneBinaryPath
+        : settings.rcloneBinaryPath;
+    const proxyUrl =
+      typeof req.body?.proxyUrl === 'string' ? req.body.proxyUrl : settings.proxyUrl;
+    const result = await testRcloneDestination(remote, {
+      customBinaryPath: binaryPath,
+      proxyUrl,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.get('/api/hot-board', async (req, res) => {

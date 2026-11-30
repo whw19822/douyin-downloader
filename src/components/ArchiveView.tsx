@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Cloud,
   Download,
   FileCheck2,
   FileWarning,
@@ -178,23 +179,35 @@ export function ArchiveView({
                       </span>
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onToggleFilePresent(item.awemeId)}
-                        title="点击切换磁盘文件状态以测试增量补下逻辑"
-                        className={`inline-flex items-center gap-1.5 font-medium hover:underline underline-offset-4 ${
-                          item.filePresent
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-amber-700 dark:text-amber-400'
-                        }`}
-                      >
-                        {item.filePresent ? (
-                          <FileCheck2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <FileWarning className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                        <span>{item.filePresent ? '文件完整' : '缺失待补下'}</span>
-                      </button>
+                      {!item.filePresent &&
+                      item.remotePaths &&
+                      item.remotePaths.length > 0 ? (
+                        <span
+                          title={item.remotePaths[0]}
+                          className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400"
+                        >
+                          <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>云端已存</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onToggleFilePresent(item.awemeId)}
+                          title="点击切换磁盘文件状态以测试增量补下逻辑"
+                          className={`inline-flex items-center gap-1.5 font-medium hover:underline underline-offset-4 ${
+                            item.filePresent
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {item.filePresent ? (
+                            <FileCheck2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <FileWarning className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{item.filePresent ? '文件完整' : '缺失待补下'}</span>
+                        </button>
+                      )}
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
                       {item.publishDate}

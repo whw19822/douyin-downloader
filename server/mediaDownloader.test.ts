@@ -29,6 +29,7 @@ test('resolveMediaOutputLocation separates per-work folders when folderStyle is 
       downloadPath: './Downloaded/',
       authorDir: 'nickname',
       folderStyle: true,
+      flattenLikesToSingleFolder: false,
     },
   );
   assert.equal(nested.authorFolder, '摄影博主A');
@@ -45,10 +46,56 @@ test('resolveMediaOutputLocation separates per-work folders when folderStyle is 
       downloadPath: './Downloaded/',
       authorDir: 'nickname',
       folderStyle: false,
+      flattenLikesToSingleFolder: false,
     },
   );
   assert.equal(path.relative(flat.rootDir, flat.itemDir), '摄影博主A');
   assert.equal(flat.safeStem, '2026-11-27_雪山日出_7400000000000000123');
+});
+
+test('resolveMediaOutputLocation places all liked works under 我的喜欢 without author subfolders when flattenLikesToSingleFolder is enabled', () => {
+  const fromAuthorA = resolveMediaOutputLocation(
+    { awemeId: '7500000000000000001', author: '作者A', authorId: 'SEC_A' },
+    '2026-11-30_风景_7500000000000000001',
+    '2026-11-30_风景_7500000000000000001',
+    {
+      downloadPath: './Downloaded/',
+      authorDir: 'nickname_uid',
+      folderStyle: false,
+      flattenLikesToSingleFolder: true,
+    },
+    { mode: 'like' },
+  );
+  const fromAuthorB = resolveMediaOutputLocation(
+    { awemeId: '7500000000000000002', author: '作者B', authorId: 'SEC_B' },
+    '2026-11-30_美食_7500000000000000002',
+    '2026-11-30_美食_7500000000000000002',
+    {
+      downloadPath: './Downloaded/',
+      authorDir: 'nickname_uid',
+      folderStyle: false,
+      flattenLikesToSingleFolder: true,
+    },
+    { mode: 'like' },
+  );
+  // Both different authors land flat inside "我的喜欢"
+  assert.equal(path.relative(fromAuthorA.rootDir, fromAuthorA.itemDir), '我的喜欢');
+  assert.equal(path.relative(fromAuthorB.rootDir, fromAuthorB.itemDir), '我的喜欢');
+
+  // Non-like modes (e.g. post) still use the author's folder
+  const postItem = resolveMediaOutputLocation(
+    { awemeId: '7500000000000000003', author: '作者A', authorId: 'SEC_A' },
+    '2026-11-30_作品_7500000000000000003',
+    '2026-11-30_作品_7500000000000000003',
+    {
+      downloadPath: './Downloaded/',
+      authorDir: 'nickname',
+      folderStyle: false,
+      flattenLikesToSingleFolder: true,
+    },
+    { mode: 'post' },
+  );
+  assert.equal(path.relative(postItem.rootDir, postItem.itemDir), '作者A');
 });
 
 test('resolveMediaOutputLocation preserves awemeId suffix in flat mode to prevent long-title overwrites', () => {
@@ -61,6 +108,7 @@ test('resolveMediaOutputLocation preserves awemeId suffix in flat mode to preven
       downloadPath: './Downloaded/',
       authorDir: 'nickname',
       folderStyle: false,
+      flattenLikesToSingleFolder: false,
     },
   );
   const second = resolveMediaOutputLocation(
@@ -71,6 +119,7 @@ test('resolveMediaOutputLocation preserves awemeId suffix in flat mode to preven
       downloadPath: './Downloaded/',
       authorDir: 'nickname',
       folderStyle: false,
+      flattenLikesToSingleFolder: false,
     },
   );
 

@@ -23,6 +23,8 @@ export type VideoQuality =
 
 export type AuthorDirMode = 'nickname' | 'sec_uid' | 'nickname_uid';
 
+export type StorageTarget = 'local' | 'rclone';
+
 export interface ParsedLink {
   id: string;
   originalUrl: string;
@@ -74,6 +76,7 @@ export interface BatchSettings {
   redownloadMissingFiles: boolean;
   downloadPinned: boolean;
   folderStyle: boolean;
+  flattenLikesToSingleFolder: boolean;
   authorDir: AuthorDirMode;
   filenameTemplate: string;
   folderTemplate: string;
@@ -85,6 +88,10 @@ export interface BatchSettings {
   includeComments: boolean;
   cookieString: string;
   proxyUrl: string;
+  storageTarget: StorageTarget;
+  rcloneBinaryPath: string;
+  rcloneRemote: string;
+  rcloneDeleteLocalAfterUpload: boolean;
 }
 
 export type JobStatus =
@@ -143,6 +150,7 @@ export interface JobItem {
   avatarUrl?: string;
   artifacts: string[];
   savedFiles: SavedFileMeta[];
+  remotePaths?: string[];
   downloadReady: boolean;
   updatedAt: string;
 }
@@ -184,6 +192,7 @@ export interface ArchiveItem {
   sourceUrl: string;
   artifacts: string[];
   savedFiles: SavedFileMeta[];
+  remotePaths?: string[];
   filePresent: boolean;
 }
 
@@ -220,6 +229,7 @@ export const DEFAULT_BATCH_SETTINGS: BatchSettings = {
   redownloadMissingFiles: true,
   downloadPinned: false,
   folderStyle: true,
+  flattenLikesToSingleFolder: false,
   authorDir: 'nickname_uid',
   filenameTemplate: '{date}_{title}_{id}',
   folderTemplate: '{date}_{title}_{id}',
@@ -231,4 +241,8 @@ export const DEFAULT_BATCH_SETTINGS: BatchSettings = {
   includeComments: false,
   cookieString: '',
   proxyUrl: '',
+  storageTarget: 'local',
+  rcloneBinaryPath: '',
+  rcloneRemote: '',
+  rcloneDeleteLocalAfterUpload: true,
 };
