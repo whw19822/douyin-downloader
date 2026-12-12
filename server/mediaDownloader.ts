@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -48,6 +49,7 @@ export function isAllowedMediaHost(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
     const host = parsed.hostname.toLowerCase();
     return ALLOWED_MEDIA_HOST_SUFFIXES.some(
       (suffix) => host === suffix || host.endsWith(`.${suffix}`),
@@ -55,6 +57,29 @@ export function isAllowedMediaHost(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+// Validate each hop before connecting and never forward login cookies to a CDN.
+export async function fetchMedia(
+  url: string,
+  init: RequestInit,
+  fetchImpl = globalThis.fetch,
+): Promise<globalThis.Response> {
+  const headers = new Headers(init.headers);
+  for (let hop = 0; hop <= 5; hop++) {
+    if (!isAllowedMediaHost(url)) throw new Error('媒体链接域名不受信任');
+    const target = new URL(url);
+    if (target.protocol !== 'https:' || !/(^|\.)douyin\.com$/i.test(target.hostname)) {
+      headers.delete('cookie');
+    }
+    const response = await fetchImpl(url, { ...init, headers, redirect: 'manual' });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    await response.body?.cancel().catch(() => undefined);
+    const location = response.headers.get('location');
+    if (!location) throw new Error('媒体重定向缺少目标地址');
+    url = new URL(location, url).href;
+  }
+  throw new Error('媒体重定向次数过多');
 }
 
 export interface DownloadedFileRecord {
@@ -228,12 +253,11 @@ export async function probeOriginalVideoUrl(
       if (options.cookieString?.trim()) {
         headers.Cookie = options.cookieString.trim();
       }
-      const res = await fetchFn(candidate.url, {
+      const res = await fetchMedia(candidate.url, {
         method: 'GET',
         headers,
-        redirect: 'follow',
         signal: controller.signal,
-      });
+      }, fetchFn);
       try {
         if (res.status !== 200 && res.status !== 206) continue;
         const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -276,7 +300,7 @@ export async function probeOriginalVideoUrl(
   return null;
 }
 
-async function downloadBinaryFile(
+export async function downloadBinaryFile(
   url: string,
   destPath: string,
   options: {
@@ -285,6 +309,7 @@ async function downloadBinaryFile(
     accept?: string;
     adjustExtByContentType?: boolean;
     maxSizeBytes?: number;
+    idleTimeoutMs?: number;
     onProgress?: (received: number, total: number) => void;
     signal?: AbortSignal;
   } = {},
@@ -302,19 +327,44 @@ async function downloadBinaryFile(
     headers.Cookie = options.cookieString.trim();
   }
 
-  const response = await fetch(url, {
-    method: 'GET',
-    headers,
-    redirect: 'follow',
-    signal: options.signal,
-  });
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  options.signal?.throwIfAborted();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), options.idleTimeoutMs ?? 45_000);
+  let response: globalThis.Response | undefined;
+  try {
+    response = await fetchMedia(url, { headers, signal: controller.signal });
+    timer.refresh();
+    return await saveResponse(response, destPath, url, {
+      ...options,
+      signal: controller.signal,
+      onChunk: () => timer.refresh(),
+    });
+  } catch (err) {
+    await response?.body?.cancel().catch(() => undefined);
+    if (controller.signal.aborted && !options.signal?.aborted) {
+      throw new Error('下载超时，长时间未收到媒体数据');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onAbort);
+  }
+}
 
+async function saveResponse(
+  response: globalThis.Response,
+  destPath: string,
+  url: string,
+  options: NonNullable<Parameters<typeof downloadBinaryFile>[2]> & { onChunk: () => void },
+) {
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => undefined);
     throw new MediaHttpStatusError(response.status);
   }
 
-  if (!isAllowedMediaHost(response.url)) {
+  if (!isAllowedMediaHost(response.url || url)) {
     await response.body.cancel().catch(() => undefined);
     throw new Error('媒体重定向目标域名不受信任');
   }
@@ -329,6 +379,13 @@ async function downloadBinaryFile(
   }
 
   const contentType = response.headers.get('content-type');
+  if (contentType && /^(text\/|application\/(json|xml)|image\/svg)/i.test(contentType)) {
+    throw new Error('收到非媒体响应，请检查链接或登录状态');
+  }
+  if (response.status === 206 && response.headers.get('content-range') !==
+      `bytes 0-${contentLength - 1}/${contentLength}`) {
+    throw new Error('CDN 仅返回部分媒体数据');
+  }
   let finalPath = destPath;
   if (options.adjustExtByContentType && contentType) {
     const detectedExt = guessImageExt(url, contentType);
@@ -339,7 +396,7 @@ async function downloadBinaryFile(
   }
   await fsp.mkdir(path.dirname(finalPath), { recursive: true });
 
-  const tmpPath = `${finalPath}.part`;
+  const tmpPath = path.join(path.dirname(finalPath), `.${randomUUID()}.part`);
   let received = 0;
   let lastProgressAt = 0;
 
@@ -354,6 +411,7 @@ async function downloadBinaryFile(
     const progressTransform = new Transform({
       highWaterMark: 128 * 1024,
       transform(chunk: Buffer, _encoding, callback) {
+        options.onChunk();
         received += chunk.length;
         if (maxSizeBytes > 0 && received > maxSizeBytes) {
           callback(new OversizedVideoError(Math.max(received, contentLength), maxSizeBytes));
@@ -379,6 +437,10 @@ async function downloadBinaryFile(
     if (stat.size === 0) {
       throw new Error('下载文件为空 (0 字节)');
     }
+    if (contentLength > 0 && !response.headers.get('content-encoding') && stat.size !== contentLength) {
+      throw new Error(`媒体文件不完整，收到 ${stat.size} / ${contentLength} 字节`);
+    }
+    options.signal?.throwIfAborted();
     await fsp.rename(tmpPath, finalPath);
     return { sizeBytes: stat.size, contentType, finalPath };
   } catch (err) {
@@ -512,7 +574,8 @@ export async function downloadAwemeMediaToDisk(
     totalBytes += sizeBytes;
   };
 
-  if (media.mediaType === 'gallery' && media.imageUrls.length > 0) {
+  if (media.mediaType === 'gallery' && settings.includeVideo) {
+    if (!media.imageUrls.length) throw new Error('未获取到图集原图地址');
     const count = media.imageUrls.length;
     for (let i = 0; i < count; i += 1) {
       const imgUrl = media.imageUrls[i];
@@ -608,7 +671,7 @@ export async function downloadAwemeMediaToDisk(
       }
     }
     pushFile('video', downloaded.finalPath, downloaded.sizeBytes);
-  } else if (media.mediaType === 'video' && !media.videoUrl) {
+  } else if (settings.includeVideo && media.mediaType === 'video' && !media.videoUrl) {
     throw new Error('未获取到该视频的直链地址（可能触发风控或作品不可见）');
   }
 
@@ -624,7 +687,7 @@ export async function downloadAwemeMediaToDisk(
       });
       pushFile('cover', finalPath, sizeBytes);
     } catch {
-      // non-fatal accessory artifact
+      options.signal?.throwIfAborted();
     }
   }
 
@@ -637,7 +700,7 @@ export async function downloadAwemeMediaToDisk(
       });
       pushFile('music', finalPath, sizeBytes);
     } catch {
-      // non-fatal accessory artifact
+      options.signal?.throwIfAborted();
     }
   }
 
@@ -653,10 +716,11 @@ export async function downloadAwemeMediaToDisk(
       });
       pushFile('avatar', finalPath, sizeBytes);
     } catch {
-      // non-fatal accessory artifact
+      options.signal?.throwIfAborted();
     }
   }
 
+  options.signal?.throwIfAborted();
   if (settings.includeJson) {
     const dest = path.join(itemDir, `${safeStem}_meta.json`);
     const payload = JSON.stringify(
@@ -681,6 +745,7 @@ export async function downloadAwemeMediaToDisk(
     pushFile('json', dest, Buffer.byteLength(payload, 'utf8'));
   }
 
+  if (!files.length) throw new Error('未保存任何文件，请检查下载内容选项');
   options.onProgress?.(100, `已落盘 ${files.length} 个文件`);
   return {
     files,

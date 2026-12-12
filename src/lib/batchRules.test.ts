@@ -106,3 +106,17 @@ test('summarizeJobItems computes accurate status tallies and progress', () => {
   assert.equal(summary.failed, 1);
   assert.equal(summary.progressPercent, 63);
 });
+
+test('config export omits credentials and sample links unless explicitly supplied', () => {
+  const settings = {
+    ...DEFAULT_BATCH_SETTINGS, cookieString: 'session=test',
+    proxyUrl: 'https://user:password@example.com', downloadPath: 'my: folder\nsecond',
+  };
+  const safe = generateConfigYaml([], settings);
+  assert.ok(safe.includes('link: []'));
+  assert.ok(safe.includes('path: "my: folder\\nsecond"'));
+  assert.doesNotMatch(safe, /session=test|password|www.douyin.com/);
+  const full = generateConfigYaml([], settings, true);
+  assert.match(full, /session=test/);
+  assert.match(full, /user:password/);
+});

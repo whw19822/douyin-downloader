@@ -1,3 +1,4 @@
+import { CookieField } from './CookieField';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
@@ -55,6 +56,7 @@ export function HotAndSettingsView({
   onNotify,
 }: HotAndSettingsViewProps) {
   const [draft, setDraft] = useState<BatchSettings>(settings);
+  const [includeCredentials, setIncludeCredentials] = useState(false);
   const [saving, setSaving] = useState(false);
   const [copiedYaml, setCopiedYaml] = useState(false);
 
@@ -104,8 +106,8 @@ export function HotAndSettingsView({
   );
 
   const liveYaml = useMemo(
-    () => generateConfigYaml(activeLinks, draft),
-    [activeLinks, draft],
+    () => generateConfigYaml(activeLinks, draft, includeCredentials),
+    [activeLinks, draft, includeCredentials],
   );
 
   const handleSave = async () => {
@@ -537,22 +539,8 @@ export function HotAndSettingsView({
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <label
-              htmlFor="cookie-textarea"
-              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              抖音登录态 Cookie（可选，仅用于突破风控与抓取主页列表）
-            </label>
-            <textarea
-              id="cookie-textarea"
-              rows={3}
-              value={draft.cookieString}
-              onChange={(e) => setDraft({ ...draft, cookieString: e.target.value })}
-              placeholder="msToken=...; ttwid=...; odin_tt=...; passport_csrf_token=..."
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-rose-500 focus:outline-none"
-            />
-          </div>
+          <CookieField id="cookie-textarea" value={draft.cookieString}
+            onChange={(cookieString) => setDraft({ ...draft, cookieString })} />
         </section>
 
         <div className="xl:col-span-5 space-y-6">
@@ -655,6 +643,11 @@ export function HotAndSettingsView({
                 </button>
               </div>
             </div>
+            <label className="flex items-start gap-2 text-xs leading-5 text-slate-600 dark:text-slate-300">
+              <input type="checkbox" checked={includeCredentials} className="accent-rose-600 mt-1"
+                onChange={(event) => setIncludeCredentials(event.target.checked)} />
+              在此预览、复制和下载中包含 Cookie 和代理地址。含登录信息的文件请勿分享。
+            </label>
             <pre className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 text-[11px] leading-relaxed font-mono overflow-x-auto max-h-64">
               {liveYaml}
             </pre>

@@ -164,6 +164,11 @@ export function renderNamingTemplate(
   };
 
   const rendered = template.replace(PLACEHOLDER_RE, (_, key: string) => map[key] ?? '');
-  const safe = sanitizeFilename(rendered);
+  let safe = sanitizeFilename(rendered);
+  // Keep the unique suffix even when a long title consumes the template limit.
+  if (template.includes('{id}') && context.id && !safe.includes(context.id)) {
+    const suffix = '_' + sanitizeFilename(context.id, 32);
+    safe = sanitizeFilename(safe, 80 - suffix.length) + suffix;
+  }
   return safe === 'untitled' && fallback ? sanitizeFilename(fallback) : safe;
 }

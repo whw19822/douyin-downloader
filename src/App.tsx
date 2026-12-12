@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Menu, X } from 'lucide-react';
+import { FileDown, Menu, X } from 'lucide-react';
 import {
   cancelJobApi,
   cancelJobItemApi,
@@ -12,6 +12,7 @@ import {
   listArchiveApi,
   listJobsApi,
   retryJobApi,
+  setJobPausedApi,
   toggleArchiveFileApi,
   updatePreferencesApi,
   updateSettingsApi,
@@ -140,8 +141,13 @@ export function App() {
     }
   }, [darkMode]);
 
+  const queueRevision = useRef(0);
+  const [pollError, setPollError] = useState(false);
   const refreshJobs = useCallback(async () => {
+    const revision = queueRevision.current;
     const jobsRes = await listJobsApi();
+    if (revision !== queueRevision.current) return;
+    setPollError(false);
     setJobs(jobsRes.jobs);
   }, []);
 
@@ -184,7 +190,7 @@ export function App() {
   }, [showNotice]);
 
   const hasActiveJobs = useMemo(
-    () => jobs.some((j) => j.status === 'pending' || j.status === 'running'),
+    () => jobs.some((j) => j.status === 'pending' || j.status === 'running' || j.running > 0),
     [jobs],
   );
   const prevHasActiveJobsRef = useRef(false);
@@ -206,7 +212,7 @@ export function App() {
       try {
         await refreshJobs();
       } catch {
-        // ignore transient poll errors
+        if (!cancelled) setPollError(true);
       }
       if (!cancelled) {
         timer = setTimeout(() => {
@@ -236,6 +242,11 @@ export function App() {
     [jobs],
   );
 
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    document.title = `${TAB_TITLES[activeTab]} · 抖存工作台`;
+  }, [activeTab]);
+
   const handleSubmitBatch = async (payload: {
     discoveryId?: string;
     selectedAwemeIds?: string[];
@@ -250,10 +261,11 @@ export function App() {
     setSubmitting(true);
     try {
       const { job } = await createBatchJobApi(payload, settings);
-      setJobs((prev) => [job, ...prev]);
+      queueRevision.current++;
+      setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
       setActiveTab('queue');
       if (job.total > 0) {
-        showNotice(`已启动真实下载任务（共 ${job.total} 个作品，正在从抖音 CDN 落盘）`);
+        showNotice(`已创建任务，共 ${job.total} 个作品，跳过 ${job.skipped} 个`);
       } else if (job.warnings && job.warnings.length > 0) {
         showNotice(job.warnings[0]);
       } else {
@@ -266,9 +278,22 @@ export function App() {
     }
   };
 
+  const handleSetPaused = async (jobId: string, paused: boolean) => {
+    try {
+      const { job } = await setJobPausedApi(jobId, paused);
+      queueRevision.current++;
+      setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
+      showNotice(job.status === 'paused' ? '已暂停排队中的作品，当前下载会继续完成' :
+        paused ? '没有等待下载的作品' : '已继续下载');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : '任务状态更新失败');
+    }
+  };
+
   const handleCancelJob = async (jobId: string) => {
     try {
       const { job } = await cancelJobApi(jobId);
+      queueRevision.current++;
       setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
       showNotice('已取消该批量任务');
     } catch (err) {
@@ -279,6 +304,7 @@ export function App() {
   const handleCancelJobItem = async (jobId: string, itemId: string) => {
     try {
       const { job } = await cancelJobItemApi(jobId, itemId);
+      queueRevision.current++;
       setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
       showNotice('已取消该作品的下载');
     } catch (err) {
@@ -289,8 +315,9 @@ export function App() {
   const handleDownloadJobItem = async (jobId: string, itemId: string) => {
     try {
       const { job } = await downloadJobItemApi(jobId, itemId);
+      queueRevision.current++;
       setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
-      showNotice('已开始单独下载该作品（忽略体积阈值）');
+      showNotice('已加入单独下载队列（忽略体积阈值）');
     } catch (err) {
       showNotice(err instanceof Error ? err.message : '启动单独下载失败');
     }
@@ -299,6 +326,7 @@ export function App() {
   const handleRetryJob = async (jobId: string) => {
     try {
       const { job } = await retryJobApi(jobId);
+      queueRevision.current++;
       setJobs((prev) => prev.map((j) => (j.jobId === jobId ? job : j)));
       showNotice('已将失败项重新加入并发队列');
     } catch (err) {
@@ -307,8 +335,10 @@ export function App() {
   };
 
   const handleDeleteJob = async (jobId: string) => {
+    if (!window.confirm('移除这条任务记录？未完成的下载将取消，已保存的文件和档案会保留。')) return;
     try {
       await deleteJobApi(jobId);
+      queueRevision.current++;
       setJobs((prev) => prev.filter((j) => j.jobId !== jobId));
       showNotice('已移除任务记录');
     } catch (err) {
@@ -317,6 +347,7 @@ export function App() {
   };
 
   const handleDeleteArchive = async (awemeId: string) => {
+    if (!window.confirm('移除档案记录？本地文件会保留，下次增量下载会重新抓取该作品。')) return;
     try {
       await deleteArchiveItemApi(awemeId);
       setArchive((prev) => prev.filter((i) => i.awemeId !== awemeId));
@@ -361,9 +392,9 @@ export function App() {
       settingsSaveTimerRef.current = null;
       pendingSettingsRef.current = null;
       if (!toPersist) return;
-      void updateSettingsApi(toPersist).catch(() => undefined);
+      void updateSettingsApi(toPersist).catch(() => showNotice('设置保存失败，请检查服务连接'));
     }, 350);
-  }, []);
+  }, [showNotice]);
 
   const handleRawInputChange = useCallback((nextValue: string) => {
     setRawInput(nextValue);
@@ -405,11 +436,12 @@ export function App() {
     a.download = 'config.yml';
     a.click();
     URL.revokeObjectURL(url);
-    showNotice('已导出当前全局配置 config.yml');
+    showNotice('已导出 config.yml，不含 Cookie 和代理地址');
   };
 
   return (
     <div className="min-h-screen flex bg-[#F8F9FA] text-[#111827] dark:bg-[#0B0F17] dark:text-[#F3F4F6]">
+      <a href="#workspace" className="sr-only focus:not-sr-only focus:fixed focus:z-50 focus:bg-white focus:text-slate-900">跳至主内容</a>
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -449,19 +481,25 @@ export function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
+              title="导出配置（不含 Cookie 和代理地址）"
               onClick={handleQuickExportYaml}
-              className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
-              导出 config.yml
+              <FileDown size={15} aria-hidden="true" /> 导出配置
             </button>
           </div>
         </header>
 
+        {pollError && hasActiveJobs && (
+          <div role="alert" className="bg-amber-100 text-amber-900 px-6 py-2 text-sm">
+            暂时无法获取任务进度，正在重新连接…
+          </div>
+        )}
         {notice && (
           <div
             role="status"
             aria-live="polite"
-            className="mx-4 sm:mx-6 mt-4 px-4 py-2.5 rounded-lg bg-slate-900 text-white dark:bg-slate-800 dark:text-slate-100 text-xs flex items-center justify-between gap-3"
+            className="fixed z-40 left-1/2 -translate-x-1/2 bottom-6 w-max max-w-[90vw] shadow-lg px-4 py-3 rounded-lg bg-slate-900 text-white dark:bg-slate-800 dark:text-slate-100 text-xs flex items-center justify-between gap-3"
           >
             <span>{notice}</span>
             <button
@@ -475,8 +513,8 @@ export function App() {
           </div>
         )}
 
-        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 py-6">
-          {activeTab === 'batch' && (
+        <main id="workspace" className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-6 xl:px-8 py-7">
+          <div hidden={activeTab !== 'batch'}>
             <BatchDownloaderView
               rawInput={rawInput}
               onChangeRawInput={handleRawInputChange}
@@ -486,12 +524,13 @@ export function App() {
               submitting={submitting}
               onNotify={showNotice}
             />
-          )}
+          </div>
 
           {activeTab === 'queue' && (
             <TaskQueueView
               jobs={jobs}
               loading={loadingInitial}
+              onSetPaused={handleSetPaused}
               onCancelJob={handleCancelJob}
               onCancelJobItem={handleCancelJobItem}
               onDownloadJobItem={handleDownloadJobItem}

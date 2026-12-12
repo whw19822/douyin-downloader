@@ -157,9 +157,20 @@ function isValidDiskFileRecord(entry: unknown): entry is DownloadedFileRecord {
   );
 }
 
+function filesComplete(files: DownloadedFileRecord[]): boolean {
+  return files.length > 0 && files.every((file) => {
+    try {
+      const stat = fs.statSync(file.absolutePath);
+      return stat.isFile() && stat.size > 0 && (!file.sizeBytes || stat.size === file.sizeBytes);
+    } catch {
+      return false;
+    }
+  });
+}
+
 function buildArtifactLabels(work: DiscoveredWork, settings: BatchSettings): string[] {
   const list: string[] = [];
-  if (work.type === 'gallery' && work.imageUrls.length > 0) {
+  if (settings.includeVideo && work.type === 'gallery' && work.imageUrls.length > 0) {
     list.push(`${work.imageUrls.length} 张无水印原图`);
   } else if (settings.includeVideo && work.videoUrl) {
     list.push(`MP4 视频 (${settings.videoQuality})`);
@@ -168,7 +179,7 @@ function buildArtifactLabels(work: DiscoveredWork, settings: BatchSettings): str
   if (settings.includeMusic && work.musicUrl) list.push('背景音乐');
   if (settings.includeAvatar && work.avatarUrl) list.push('作者头像');
   if (settings.includeJson) list.push('元数据 JSON');
-  return list.length > 0 ? list : ['元数据 JSON'];
+  return list;
 }
 
 export interface DiscoveryResultPayload {
@@ -348,7 +359,7 @@ export class BatchJobStore {
         artifacts: Array.isArray(item.artifacts) ? item.artifacts : [],
         filePresent:
           diskFiles.length > 0
-            ? diskFiles.some((f) => fs.existsSync(f.absolutePath))
+            ? filesComplete(diskFiles)
             : Boolean(item.filePresent),
       });
     }
@@ -361,7 +372,8 @@ export class BatchJobStore {
       .sort(
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       )
-      .slice(0, MAX_PERSISTED_JOBS);
+      .filter((job, index) => index < MAX_PERSISTED_JOBS ||
+        job.status === 'paused' || job.status === 'pending' || job.status === 'running');
 
     for (const rawJob of sortedJobs) {
       const items: JobItem[] = Array.isArray(rawJob.items)
@@ -372,7 +384,12 @@ export class BatchJobStore {
               artifacts: Array.isArray(rawItem.artifacts) ? rawItem.artifacts : [],
             };
 
-            if (item.status === 'running' || item.status === 'pending') {
+            if (rawJob.status === 'paused' && item.status === 'running') {
+              item.status = 'pending';
+              item.progress = 0;
+              item.message = '等待继续下载';
+              needsResave = true;
+            } else if (rawJob.status !== 'paused' && (item.status === 'running' || item.status === 'pending')) {
               item.status = 'cancelled';
               item.progress = 0;
               item.downloadReady = false;
@@ -384,7 +401,7 @@ export class BatchJobStore {
                 this.itemDiskFiles.get(`${rawJob.jobId}:${item.itemId}`) ||
                 this.archiveDiskFiles.get(item.awemeId) ||
                 [];
-              item.downloadReady = directFiles.some((f) => fs.existsSync(f.absolutePath));
+              item.downloadReady = filesComplete(directFiles);
             }
             return item;
           })
@@ -392,6 +409,7 @@ export class BatchJobStore {
 
       const job: BatchJob = {
         ...rawJob,
+        settingsSnapshot: { ...rawJob.settingsSnapshot, proxyUrl: '' },
         sourceUrls: Array.isArray(rawJob.sourceUrls) ? rawJob.sourceUrls : [],
         warnings: Array.isArray(rawJob.warnings) ? rawJob.warnings : [],
         items,
@@ -449,7 +467,8 @@ export class BatchJobStore {
       .sort(
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       )
-      .slice(0, MAX_PERSISTED_JOBS);
+      .filter((job, index) => index < MAX_PERSISTED_JOBS ||
+        job.status === 'paused' || job.status === 'pending' || job.status === 'running');
 
     const activeJobIds = new Set(sortedJobs.map((j) => j.jobId));
     const itemDiskFilesObj: Record<string, DownloadedFileRecord[]> = {};
@@ -533,6 +552,8 @@ export class BatchJobStore {
         this.cancelledItems.delete(itemKey);
       }
     }
+    this.lastSummaryRefreshAt.delete(jobId);
+    this.cancelledJobs.delete(jobId);
     const deleted = this.jobs.delete(jobId);
     if (deleted) {
       this.persistStateNow();
@@ -545,7 +566,7 @@ export class BatchJobStore {
     for (const [awemeId, arch] of this.archive.entries()) {
       const files = this.archiveDiskFiles.get(awemeId) || [];
       if (files.length > 0) {
-        arch.filePresent = files.some((f) => fs.existsSync(f.absolutePath));
+        arch.filePresent = filesComplete(files);
       }
     }
     return Array.from(this.archive.values()).sort(
@@ -851,6 +872,9 @@ export class BatchJobStore {
       }
     }
 
+    if (input.discoveryId && input.selectedAwemeIds?.length === 0) {
+      throw new Error('请至少选择一个作品');
+    }
     const jobId = `job-${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     let discoveredWorks: DiscoveredWork[] = [];
@@ -872,7 +896,7 @@ export class BatchJobStore {
       } else if (Array.isArray(input.works) && input.works.length > 0) {
         discoveredWorks = input.works;
       } else {
-        throw new Error('解析缓存已过期，请重新点击「深度解析全部作品」后再开始下载');
+        throw new Error('解析缓存已过期，请重新点击「解析预览」后再开始下载');
       }
     } else if (Array.isArray(input.works) && input.works.length > 0) {
       discoveredWorks = input.works;
@@ -888,7 +912,9 @@ export class BatchJobStore {
       const existingDiskFiles = this.archiveDiskFiles.get(work.awemeId) || [];
       const hasFileOnDisk =
         Boolean(archived?.filePresent) &&
-        existingDiskFiles.some((f) => fs.existsSync(f.absolutePath));
+        (!merged.includeVideo || existingDiskFiles.some((f) =>
+          f.kind === (work.type === 'gallery' ? 'image' : 'video'))) &&
+        filesComplete(existingDiskFiles);
       const hasCloudBackup =
         Array.isArray(archived?.remotePaths) && archived!.remotePaths!.length > 0;
 
@@ -903,7 +929,7 @@ export class BatchJobStore {
       const maxVideoSizeBytes =
         merged.maxVideoSizeMb > 0 ? merged.maxVideoSizeMb * 1048576 : 0;
       const skipOversized =
-        !skipIncremental &&
+        !skipIncremental && merged.includeVideo &&
         maxVideoSizeBytes > 0 &&
         work.type === 'video' &&
         work.sizeBytes > maxVideoSizeBytes;
@@ -999,13 +1025,14 @@ export class BatchJobStore {
 
     const summary = summarizeJobItems(items);
     const { cookieString: _ignored, ...safeSnapshot } = merged;
+    safeSnapshot.proxyUrl = '';
     void _ignored;
 
     const job: BatchJob = {
       jobId,
       label:
         items.length > 0
-          ? `真实批量下载（${items.length} 个作品：${items.filter((i) => i.type === 'video').length} 视频 / ${items.filter((i) => i.type === 'gallery').length} 图文）`
+          ? `批量下载（${items.length} 个作品：${items.filter((i) => i.type === 'video').length} 视频 / ${items.filter((i) => i.type === 'gallery').length} 图文）`
           : `解析任务（未获取到可下载作品）`,
       createdAt: now,
       status:
@@ -1066,70 +1093,92 @@ export class BatchJobStore {
     }
   }
 
+  pauseJob(jobId: string): BatchJob | undefined {
+    const job = this.getJob(jobId);
+    if (job && (job.status === 'pending' || job.status === 'running') && job.pending > 0) {
+      job.status = 'paused';
+      this.persistStateNow();
+    }
+    return job;
+  }
+
+  resumeJob(jobId: string): BatchJob | undefined {
+    const job = this.getJob(jobId);
+    if (job?.status === 'paused') {
+      job.status = 'pending';
+      this.queuePendingItems(job);
+    }
+    return job;
+  }
+
+  private queuePendingItems(job: BatchJob) {
+    this.cancelledJobs.delete(job.jobId);
+    job.finishedAt = undefined;
+    this.refreshJobSummary(job);
+    if (job.status !== 'paused') {
+      job.status = 'running';
+      void this.runJobWorkerPool(job.jobId, {
+        ...job.settingsSnapshot,
+        cookieString: this.settings.cookieString,
+      });
+    }
+    this.persistStateNow();
+  }
+
   private async runJobWorkerPool(jobId: string, settings: BatchSettings) {
     const job = this.jobs.get(jobId);
-    if (!job) return;
-
-    this.cancelledJobs.delete(jobId);
+    // A cancelled pool may still be closing streams. Its final pass picks up any
+    // retries requested in the meantime, without starting a second writer.
+    if (!job || this.jobAbortControllers.has(jobId)) return;
     const controller = new AbortController();
     this.jobAbortControllers.set(jobId, controller);
-
     job.status = 'running';
-    job.startedAt = job.startedAt || new Date().toISOString();
-    this.persistStateNow();
+    job.startedAt ??= new Date().toISOString();
 
     const pendingItems = job.items.filter((i) => i.status === 'pending');
     let cursor = 0;
-
     const worker = async () => {
-      while (cursor < pendingItems.length) {
-        if (this.cancelledJobs.has(jobId) || controller.signal.aborted) {
-          return;
+      while (cursor < pendingItems.length && job.status === 'running' && !controller.signal.aborted) {
+        const item = pendingItems[cursor++];
+        if (item.status !== 'pending') continue;
+        try {
+          await this.downloadSingleItem(job, item, settings, controller.signal, {
+            ignoreSizeLimit: item.ignoreSizeLimit,
+          });
+        } catch (err) {
+          if (!controller.signal.aborted && !this.cancelledItems.has(`${jobId}:${item.itemId}`)) {
+            item.status = 'failed';
+            item.progress = 0;
+            item.message = err instanceof Error ? err.message : '下载异常';
+            item.updatedAt = new Date().toISOString();
+          }
         }
-        const item = pendingItems[cursor];
-        cursor += 1;
-        const itemKey = `${jobId}:${item.itemId}`;
-        if (item.status !== 'pending' || this.cancelledItems.has(itemKey)) {
-          continue;
-        }
-        await this.downloadSingleItem(job, item, settings, controller.signal);
       }
     };
 
-    const poolSize = Math.min(
-      Math.max(1, settings.concurrency),
-      Math.max(1, pendingItems.length),
-    );
-    await Promise.all(Array.from({ length: poolSize }, () => worker()));
+    const poolSize = Math.min(Math.max(1, settings.concurrency), pendingItems.length);
+    await Promise.all(Array.from({ length: poolSize }, worker));
     this.jobAbortControllers.delete(jobId);
-
-    if (this.cancelledJobs.has(jobId)) {
-      for (const item of job.items) {
-        if (item.status === 'pending' || item.status === 'running') {
-          item.status = 'cancelled';
-          item.message = '任务已手动取消';
-          item.updatedAt = new Date().toISOString();
-        }
-      }
-      this.refreshJobSummary(job);
-      job.status = 'cancelled';
-      job.finishedAt = new Date().toISOString();
-      this.persistStateNow();
+    if (this.jobs.get(jobId) !== job) return;
+    this.refreshJobSummary(job);
+    if (job.pending > 0) {
+      if (this.jobs.get(jobId)?.status !== 'paused') this.queuePendingItems(job);
+      else this.persistStateNow();
       return;
     }
-
-    this.refreshJobSummary(job);
-    job.finishedAt = new Date().toISOString();
-    if (job.failed === 0) {
-      job.status = 'success';
-    } else if (job.success > 0 || job.skipped > 0) {
-      job.status = 'partial';
-    } else if (job.items.every((i) => i.status === 'cancelled')) {
-      job.status = 'cancelled';
-    } else {
-      job.status = 'failed';
-    }
+    this.finishJob(job);
     this.persistStateNow();
+  }
+
+  private finishJob(job: BatchJob) {
+    job.finishedAt = new Date().toISOString();
+    if (this.cancelledJobs.has(job.jobId) || job.items.every((i) => i.status === 'cancelled')) {
+      job.status = 'cancelled';
+    } else if (job.failed === 0) {
+      job.status = 'success';
+    } else {
+      job.status = job.success > 0 || job.skipped > 0 ? 'partial' : 'failed';
+    }
   }
 
   private async runSerializedChromiumRefresh<T>(fn: () => Promise<T>): Promise<T> {
@@ -1292,6 +1341,7 @@ export class BatchJobStore {
       itemController.signal.aborted;
 
     const markItemCancelled = () => {
+      if (item.status === 'pending' || !this.jobs.has(job.jobId)) return;
       item.status = 'cancelled';
       item.progress = 0;
       item.downloadReady = false;
@@ -1318,7 +1368,7 @@ export class BatchJobStore {
 
     try {
       const maxVideoSizeBytes =
-        !options?.ignoreSizeLimit && settings.maxVideoSizeMb > 0
+        settings.includeVideo && !options?.ignoreSizeLimit && settings.maxVideoSizeMb > 0
           ? settings.maxVideoSizeMb * 1048576
           : 0;
 
@@ -1351,7 +1401,7 @@ export class BatchJobStore {
 
       // Proactive check: if the queued CDN URL already expired (e.g. overnight 3,000-item queue),
       // refresh it BEFORE hitting CDN with a guaranteed HTTP 403.
-      if (hasExpiredItemMediaUrls(item)) {
+      if (settings.includeVideo && hasExpiredItemMediaUrls(item)) {
         item.message = '检测到直链签名已过期，正在自动续签最新直链...';
         item.updatedAt = new Date().toISOString();
         this.refreshJobSummaryThrottled(job);
@@ -1547,7 +1597,7 @@ export class BatchJobStore {
           item.avatarUrl = undefined;
           item.message = useGdriveDesktop
             ? `已写入 ${finalFiles.length} 个文件至 Google Drive（${gdriveDisplaySub}，后台自动流式上传）`
-            : `已真实下载 ${finalFiles.length} 个文件至 ${displayOutputDir}`;
+            : `已下载 ${finalFiles.length} 个文件至 ${displayOutputDir}`;
           item.updatedAt = new Date().toISOString();
 
           this.archive.set(item.awemeId, {
@@ -1577,6 +1627,10 @@ export class BatchJobStore {
           if (tempStagingDir) {
             fs.rmSync(tempStagingDir, { recursive: true, force: true });
           }
+          if (isCancelled()) {
+            markItemCancelled();
+            return;
+          }
           if (err instanceof OversizedVideoError) {
             item.sizeBytes = err.actualSizeBytes;
             item.status = 'skipped';
@@ -1587,10 +1641,6 @@ export class BatchJobStore {
             item.updatedAt = new Date().toISOString();
             this.refreshJobSummary(job);
             this.schedulePersistState();
-            return;
-          }
-          if (isCancelled()) {
-            markItemCancelled();
             return;
           }
 
@@ -1680,40 +1730,10 @@ export class BatchJobStore {
     item.skippedReason = undefined;
     item.progress = 0;
     item.downloadReady = false;
-    item.message = '已启动单独下载（忽略体积阈值）';
+    item.ignoreSizeLimit = true;
+    item.message = '已排队单独下载（忽略体积阈值）';
     item.updatedAt = new Date().toISOString();
-
-    job.status = 'running';
-    job.finishedAt = undefined;
-    this.refreshJobSummary(job);
-    this.persistStateNow();
-
-    const effectiveSettings: BatchSettings = {
-      ...job.settingsSnapshot,
-      cookieString: this.settings.cookieString,
-    };
-
-    const parentSignal =
-      this.jobAbortControllers.get(jobId)?.signal ?? new AbortController().signal;
-
-    void this.downloadSingleItem(job, item, effectiveSettings, parentSignal, {
-      ignoreSizeLimit: true,
-    }).finally(() => {
-      this.refreshJobSummary(job);
-      if (job.pending === 0 && job.running === 0) {
-        job.finishedAt = new Date().toISOString();
-        if (job.failed === 0) {
-          job.status = 'success';
-        } else if (job.success > 0 || job.skipped > 0) {
-          job.status = 'partial';
-        } else if (job.items.every((i) => i.status === 'cancelled')) {
-          job.status = 'cancelled';
-        } else {
-          job.status = 'failed';
-        }
-      }
-      this.persistStateNow();
-    });
+    this.queuePendingItems(job);
 
     return job;
   }
@@ -1738,12 +1758,10 @@ export class BatchJobStore {
 
       this.refreshJobSummary(job);
       if (
-        (job.status === 'pending' || job.status === 'running') &&
         job.pending === 0 &&
         job.running === 0
       ) {
-        job.finishedAt = job.finishedAt || new Date().toISOString();
-        job.status = job.success > 0 || job.skipped > 0 ? 'partial' : 'cancelled';
+        this.finishJob(job);
       }
       this.persistStateNow();
     }
@@ -1757,7 +1775,7 @@ export class BatchJobStore {
     if (!job) return undefined;
     this.cancelledJobs.add(jobId);
     this.jobAbortControllers.get(jobId)?.abort();
-    if (job.status === 'pending' || job.status === 'running') {
+    if (job.status === 'pending' || job.status === 'running' || job.status === 'paused') {
       for (const item of job.items) {
         if (item.status === 'pending' || item.status === 'running') {
           item.status = 'cancelled';
@@ -1791,15 +1809,7 @@ export class BatchJobStore {
         retried += 1;
       }
     }
-    if (retried > 0) {
-      this.refreshJobSummary(job);
-      job.finishedAt = undefined;
-      this.persistStateNow();
-      void this.runJobWorkerPool(jobId, {
-        ...job.settingsSnapshot,
-        cookieString: this.settings.cookieString,
-      });
-    }
+    if (retried > 0) this.queuePendingItems(job);
     return job;
   }
 

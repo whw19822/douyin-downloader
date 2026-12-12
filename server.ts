@@ -1,5 +1,6 @@
 import express from 'express';
-import cors from 'cors';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Server } from 'node:http';
@@ -14,7 +15,7 @@ import {
   type CdpSessionFactory,
 } from './server/douyinScraper';
 import { jobStore, serializeJobForClient } from './server/jobStore';
-import { isAllowedMediaHost, streamFilesAsZip } from './server/mediaDownloader';
+import { fetchMedia, isAllowedMediaHost, streamFilesAsZip } from './server/mediaDownloader';
 import {
   detectGoogleDriveDesktopStatus,
   testGdriveDesktopDestination,
@@ -50,9 +51,10 @@ export async function createAndStartServer(
   options: ServerStartOptions = {},
 ): Promise<StartedServerHandle> {
   const port = options.port ?? Number(process.env.PORT || 3000);
-  const host = options.host ?? '0.0.0.0';
-  const isProd = options.isProd ?? process.env.NODE_ENV === 'production';
-  const distDir = options.distDir ?? path.join(__dirname, 'dist');
+  const host = options.host ?? (process.env.HOST || '127.0.0.1');
+  const bundled = path.extname(__filename) === '.mjs';
+  const isProd = options.isProd ?? (bundled || process.env.NODE_ENV === 'production');
+  const distDir = options.distDir ?? path.resolve(__dirname, bundled ? '../dist' : 'dist');
   const dataDir = jobStore.configurePersistence(options.dataDir);
 
   if (options.createCdpSession) {
@@ -60,8 +62,35 @@ export async function createAndStartServer(
   }
 
   const app = express();
-  app.use(cors());
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    const origin = req.get('origin');
+    const local = ['127.0.0.1', 'localhost', '::1'].includes(host);
+    if ((local && !['127.0.0.1', 'localhost', '[::1]'].includes(req.hostname)) ||
+        (origin && origin !== `http://${req.get('host')}` && origin !== `https://${req.get('host')}`) ||
+        req.get('sec-fetch-site') === 'cross-site') {
+      res.status(403).json({ error: '仅允许从工作台所在地址访问' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '100mb' }));
+  app.use('/api', (req, res, next) => {
+    const settings = req.path === '/settings' ? req.body : req.body?.settings;
+    if (settings?.startDate && settings?.endDate && settings.startDate > settings.endDate) {
+      res.status(400).json({ error: '起始日期不能晚于截止日期' });
+      return;
+    }
+    if (req.path === '/jobs' && req.body?.discoveryId && Array.isArray(req.body.selectedAwemeIds)
+        && !req.body.selectedAwemeIds.some((id: unknown) => typeof id === 'string' && id.trim())) {
+      res.status(400).json({ error: '请至少选择一个作品' });
+      return;
+    }
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -225,6 +254,18 @@ export async function createAndStartServer(
     }
   });
 
+  for (const action of ['pause', 'resume'] as const) {
+    app.post(`/api/jobs/:jobId/${action}`, (req, res) => {
+      const { jobId } = req.params;
+      const job = action === 'pause' ? jobStore.pauseJob(jobId) : jobStore.resumeJob(jobId);
+      if (!job) {
+        res.status(404).json({ error: '未找到指定任务' });
+        return;
+      }
+      res.json({ job: serializeJobForClient(job) });
+    });
+  }
+
   app.post('/api/jobs/:jobId/cancel', (req, res) => {
     const job = jobStore.cancelJob(req.params.jobId);
     if (!job) {
@@ -303,7 +344,7 @@ export async function createAndStartServer(
         'Content-Disposition',
         `attachment; filename="douyin-video.mp4"; filename*=UTF-8''${encoded}`,
       );
-      fs.createReadStream(primaryVideo.absolutePath).pipe(res);
+      await pipeline(fs.createReadStream(primaryVideo.absolutePath), res).catch(() => res.destroy());
       return;
     }
 
@@ -345,7 +386,7 @@ export async function createAndStartServer(
         'Content-Disposition',
         `attachment; filename="douyin-video.mp4"; filename*=UTF-8''${encoded}`,
       );
-      fs.createReadStream(primaryVideo.absolutePath).pipe(res);
+      await pipeline(fs.createReadStream(primaryVideo.absolutePath), res).catch(() => res.destroy());
       return;
     }
     await streamFilesAsZip(
@@ -368,7 +409,7 @@ export async function createAndStartServer(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const upstream = await fetch(rawUrl, {
+      const upstream = await fetchMedia(rawUrl, {
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
@@ -377,20 +418,25 @@ export async function createAndStartServer(
         signal: controller.signal,
       });
       if (!upstream.ok) {
+        await upstream.body?.cancel();
         res.status(upstream.status).end();
         return;
       }
       const ct = upstream.headers.get('content-type') || 'image/jpeg';
-      if (!ct.startsWith('image/')) {
+      if (!/^image\/(jpeg|png|webp|avif|gif|bmp)(;|$)/i.test(ct) || !upstream.body) {
+        await upstream.body?.cancel();
         res.status(400).end();
         return;
       }
       res.setHeader('Content-Type', ct);
       res.setHeader('Cache-Control', 'public, max-age=3600');
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.send(buf);
+      const stream = Readable.fromWeb(
+        upstream.body as unknown as import('node:stream/web').ReadableStream,
+      );
+      await pipeline(stream, res, { signal: controller.signal });
     } catch {
-      res.status(502).end();
+      if (!res.headersSent) res.status(502).end();
+      else res.destroy();
     } finally {
       clearTimeout(timer);
     }
@@ -493,6 +539,17 @@ export async function createAndStartServer(
     const result = await fetchDouyinHotBoard(settings.cookieString, forceRefresh);
     res.json(result);
   });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: '接口不存在' });
+  });
+  const handleError: express.ErrorRequestHandler = (err, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.status === 413 ? 413 : err.status === 400 ? 400 : 500;
+    res.status(status).json({ error: status === 413 ? '请求内容过大' :
+      status === 400 ? '请求格式错误' : '服务暂时无法处理请求' });
+  };
+  app.use(handleError);
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

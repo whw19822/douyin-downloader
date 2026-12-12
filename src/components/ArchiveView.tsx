@@ -31,12 +31,15 @@ export function ArchiveView({
   onRedownloadUrl,
   onGoToBatch,
 }: ArchiveViewProps) {
+  const [missingOnly, setMissingOnly] = useState(false);
+  const [limit, setLimit] = useState(100);
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((item) => {
+      if (missingOnly && (item.filePresent || item.remotePaths?.length)) return false;
       if (typeFilter !== 'all' && item.type !== typeFilter) return false;
       if (!q) return true;
       return (
@@ -46,7 +49,7 @@ export function ArchiveView({
         item.filename.toLowerCase().includes(q)
       );
     });
-  }, [items, query, typeFilter]);
+  }, [items, query, typeFilter, missingOnly]);
 
   const totalBytes = useMemo(
     () => items.reduce((sum, item) => sum + item.sizeBytes, 0),
@@ -101,6 +104,11 @@ export function ArchiveView({
           ))}
         </div>
 
+        <label className="flex gap-2 text-xs items-center">
+          <input type="checkbox" className="accent-rose-600" checked={missingOnly}
+            onChange={(e) => setMissingOnly(e.target.checked)} />
+          只看本地缺失
+        </label>
         <div className="relative w-full sm:w-72">
           <Search
             className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -158,7 +166,7 @@ export function ArchiveView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
-                {filtered.map((item) => (
+                {filtered.slice(0, limit).map((item) => (
                   <tr
                     key={item.awemeId}
                     className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
@@ -249,6 +257,10 @@ export function ArchiveView({
                 ))}
               </tbody>
             </table>
+            {filtered.length > limit && (
+              <button type="button" className="w-full p-4 text-sm text-rose-700 dark:text-rose-400"
+                onClick={() => setLimit((n) => n + 100)}>加载更多（{limit} / {filtered.length}）</button>
+            )}
           </div>
         )}
       </section>
