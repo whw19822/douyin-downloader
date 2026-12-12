@@ -146,8 +146,24 @@ export async function createAndStartServer(
     }
   });
 
+  app.post('/api/discover/:sessionId/:action', (req, res) => {
+    const { sessionId, action } = req.params;
+    if (action !== 'pause' && action !== 'resume' && action !== 'cancel') {
+      res.status(400).json({ error: '不支持的解析操作' });
+      return;
+    }
+    const status = jobStore.controlDiscoverySession(sessionId, action);
+    if (!status) {
+      res.status(404).json({ error: '未找到对应的解析会话' });
+      return;
+    }
+    // The poller is the only reader that consumes the final result.
+    res.json({ status });
+  });
+
   app.get('/api/discover/:sessionId', (req, res) => {
-    const session = jobStore.consumeDiscoverySession(req.params.sessionId);
+    const session = jobStore.consumeDiscoverySession(req.params.sessionId,
+      typeof req.query.previewId === 'string' ? req.query.previewId : undefined);
     if (!session) {
       res.status(404).json({ error: '未找到对应的解析会话' });
       return;

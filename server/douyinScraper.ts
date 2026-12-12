@@ -10,6 +10,8 @@ import {
   type ParsedAwemeMedia,
   type RawAweme,
 } from '../src/lib/douyinParser';
+import type { DiscoveryControl } from './discoveryControl';
+import { ActivityDates, activityTimeCursor, olderSuffix } from './activityDates';
 import { isWithinDateRange } from '../src/lib/batchRules';
 import { buildCanonicalDouyinUrl } from '../src/lib/urlParser';
 import type {
@@ -208,6 +210,7 @@ export async function fetchSingleAwemeBySharePage(
   quality: VideoQuality,
   cookieString?: string,
   preferGallery = false,
+  control?: DiscoveryControl,
 ): Promise<ParsedAwemeMedia | null> {
   const encodedId = encodeURIComponent(awemeId);
   const urlsToTry = preferGallery
@@ -223,6 +226,7 @@ export async function fetchSingleAwemeBySharePage(
       ];
 
   for (const shareUrl of urlsToTry) {
+    await control?.wait();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6500);
     try {
@@ -564,7 +568,22 @@ export interface ScrapeProgressUpdate {
   stageMessage?: string;
 }
 
+// Combine earlier links and modes with the current partial page, preferring
+// confirmed dates when the same work appears in multiple lists.
+export function mergePreview(previous: Map<string, DiscoveredWork>, current: DiscoveredWork[]) {
+  const merged = new Map(previous);
+  for (const work of current) {
+    const prior = merged.get(work.awemeId);
+    if (!prior || (prior.actionDateUncertain && !work.actionDateUncertain)) {
+      merged.set(work.awemeId, work);
+    }
+  }
+  return [...merged.values()];
+}
+
 interface ScrapeOptions {
+  onDatePause?: (works: DiscoveredWork[], warnings: string[]) => Promise<void>;
+  control?: DiscoveryControl;
   quality: VideoQuality;
   cookieString?: string;
   mode: DownloadMode;
@@ -816,8 +835,8 @@ function extractNextCursorFromPayload(
   const primaryKey = getCursorParamName(kind);
   const candidates =
     primaryKey === 'max_cursor'
-      ? [data.max_cursor, data.cursor]
-      : [data.cursor, data.max_cursor];
+      ? [data.max_cursor, data.cursor, data.next_cursor]
+      : [data.cursor, data.max_cursor, data.next_cursor];
   for (const val of candidates) {
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
       return String(val);
@@ -951,7 +970,10 @@ async function performMouseAndContainerScroll(
   session: CdpSession,
   kind: ScrapeTargetKind,
   nudge: boolean,
+  shouldStop: () => boolean,
+  control?: DiscoveryControl,
 ): Promise<ScrollStepResult> {
+  await control?.wait();
   const isCollectionMode = kind === 'collection';
 
   if (nudge) {
@@ -990,6 +1012,7 @@ async function performMouseAndContainerScroll(
     await sleep(220);
   }
 
+  await control?.wait();
   const evalRes = await session
     .send('Runtime.evaluate', {
       returnByValue: true,
@@ -1214,6 +1237,8 @@ async function performMouseAndContainerScroll(
   // Dispatch real mouseWheel events over each detected scrollable container so Douyin's
   // wheel / IntersectionObserver / virtualized scrollers genuinely paginate to the bottom.
   for (const pt of parsed.wheelTargets.slice(0, 2)) {
+    await control?.wait();
+    if (shouldStop()) break;
     await session
       .send('Input.dispatchMouseEvent', {
         type: 'mouseMoved',
@@ -1224,6 +1249,8 @@ async function performMouseAndContainerScroll(
 
     const ticks = nudge ? 4 : 3;
     for (let t = 0; t < ticks; t += 1) {
+      await control?.wait();
+      if (shouldStop()) break;
       await session
         .send('Input.dispatchMouseEvent', {
           type: 'mouseWheel',
@@ -1243,6 +1270,7 @@ async function performMouseAndContainerScroll(
 async function fetchNextCursorViaInPageXhr(
   session: CdpSession,
   nextPathAndQuery: string,
+  form?: string,
 ): Promise<string | null> {
   const evalRes = await session
     .send('Runtime.evaluate', {
@@ -1252,7 +1280,9 @@ async function fetchNextCursorViaInPageXhr(
         return await new Promise((resolve) => {
           try {
             const xhr = new XMLHttpRequest();
-            xhr.open('GET', ${JSON.stringify(nextPathAndQuery)}, true);
+            const form = ${JSON.stringify(form ?? null)};
+            xhr.open(form ? 'POST' : 'GET', ${JSON.stringify(nextPathAndQuery)}, true);
+            if (form) xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
             xhr.withCredentials = true;
             xhr.timeout = 8500;
             xhr.onload = () => {
@@ -1260,7 +1290,7 @@ async function fetchNextCursorViaInPageXhr(
             };
             xhr.onerror = () => resolve('');
             xhr.ontimeout = () => resolve('');
-            xhr.send();
+            xhr.send(form);
           } catch {
             resolve('');
           }
@@ -1273,11 +1303,67 @@ async function fetchNextCursorViaInPageXhr(
   return text.trim() ? text : null;
 }
 
+async function resolveActivityBoundaries(
+  session: CdpSession,
+  apiUrl: string,
+  dates: ActivityDates,
+  works: Map<string, DiscoveredWork>,
+  control?: DiscoveryControl,
+) {
+  const pending = new Map<string, number>();
+  for (const { ids } of dates.boundaries) {
+    for (const id of ids) {
+      if (works.get(id)?.actionDateUncertain) pending.set(id, (pending.get(id) ?? 0) + 1);
+    }
+  }
+  for (const { ids, before, keepOlder, cursorLength } of dates.boundaries) {
+    if (!ids.some((id) => pending.has(id))) continue;
+    const url = new URL(apiUrl, 'https://www.douyin.com');
+    // Only read list endpoints. Never replay a collect/uncollect action.
+    const isCollection = /^\/aweme\/v1\/web\/aweme\/listcollection\/?$/.test(url.pathname);
+    if (!isCollection && !/^\/aweme\/v1\/web\/aweme\/favorite\/?$/.test(url.pathname)) continue;
+    const cursor = String(before / 1000).padEnd(cursorLength, '0');
+    const count = String(ids.length);
+    url.searchParams.set('count', count);
+    const path = buildNextCursorApiUrl(url.href, isCollection ? 'cursor' : 'max_cursor', cursor);
+    if (!path) continue;
+    const form = isCollection ? new URLSearchParams({ cursor, count }).toString() : undefined;
+    await control?.wait();
+    const result = await fetchNextCursorViaInPageXhr(session, path, form);
+    if (!result) continue;
+    try {
+      const data = JSON.parse(result);
+      if (Number(data.status_code ?? 0) !== 0 || !Array.isArray(data.aweme_list)) continue;
+      const older = olderSuffix(
+        ids,
+        data.aweme_list.map((item: RawAweme) => String(item.aweme_id || '')),
+      );
+      if (!older) continue;
+      for (const id of ids) {
+        const work = works.get(id);
+        if (!work?.actionDateUncertain) continue;
+        if (older.has(id) !== keepOlder) {
+          works.delete(id);
+          pending.delete(id);
+        } else {
+          const remaining = (pending.get(id) ?? 1) - 1;
+          pending.set(id, remaining);
+          if (remaining === 0) delete work.actionDateUncertain;
+        }
+      }
+    } catch {
+      // Unresolved entries remain unchecked in the preview.
+    }
+  }
+}
+
 async function scrapePageInSession(
   session: CdpSession,
   targetUrl: string,
   options: ScrapeOptions,
 ): Promise<PageScrapeResult> {
+  const { control } = options;
+  const now = () => control?.now() ?? Date.now();
   const warnings: string[] = [];
   const worksMap = new Map<string, DiscoveredWork>();
   const mixesMap = new Map<string, DiscoveredMixSummary>();
@@ -1293,7 +1379,16 @@ async function scrapePageInSession(
   let targetApiPagesReceived = 0;
   let lastTargetApiUrl = '';
   let lastNextCursor: string | undefined;
-  let olderThanStartDatePages = 0;
+  const seenActivityPages = new Set<string>();
+  const activity = (options.startDate || options.endDate) &&
+    (options.target.kind === 'user_like' || options.target.kind === 'user_collect')
+    ? new ActivityDates(options.target.kind === 'user_like' ? 'like' : 'collect', options.startDate, options.endDate)
+    : undefined;
+  let unmatchedPages = 0;
+  const needsDateDecision = () => unmatchedPages >= 2;
+  const publishWarning = () => activity?.usedPublishDate
+    ? [`部分作品无法确定${activity.label}时间，已按发布日期筛选，最近${activity.label}的老作品可能未显示。`]
+    : [];
   let active = true;
 
   const requestUrlMap = new Map<
@@ -1324,11 +1419,13 @@ async function scrapePageInSession(
       videoCount,
       galleryCount,
       pagesFetched: targetApiPagesReceived,
-      expectedTotal:
+      expectedTotal: activity ? undefined :
         options.maxItems > 0 && expectedTotal
           ? Math.min(expectedTotal, options.maxItems)
           : expectedTotal,
-      stageMessage,
+      stageMessage: stageMessage ?? (activity?.usedPublishDate
+        ? `部分作品按发布日期筛选，已读取 ${targetApiPagesReceived} 页`
+        : activity ? `正在按${activity.label}时间筛选，已读取 ${targetApiPagesReceived} 页` : undefined),
     });
   };
 
@@ -1348,7 +1445,11 @@ async function scrapePageInSession(
 
     let data: Record<string, unknown>;
     try {
-      data = JSON.parse(text) as Record<string, unknown>;
+      // Preserve long integer cursors when reusing them in the next request.
+      const payload = activity && role === 'target'
+        ? text.replace(/("(?:max_cursor|cursor|next_cursor)"\s*:\s*)(\d{16,})(?=\s*[,}])/g, '$1"$2"')
+        : text;
+      data = JSON.parse(payload) as Record<string, unknown>;
     } catch {
       return;
     }
@@ -1412,8 +1513,18 @@ async function scrapePageInSession(
 
     if (role !== 'target') return;
 
-    lastTargetApiUrl = apiUrl;
     const nextCursor = extractNextCursorFromPayload(data, options.target.kind);
+    if ((activity || options.startDate) && Array.isArray(data.aweme_list) && data.aweme_list.length) {
+      // Chromium can replay an earlier request after a tab click or scroll.
+      // Ignore it before it can overwrite the cursor or exhaust the page budget.
+      const ids = data.aweme_list.map((item: RawAweme) => item.aweme_id);
+      if (ids.every(Boolean)) {
+        const key = ids.join(',');
+        if (seenActivityPages.has(key)) return;
+        seenActivityPages.add(key);
+      }
+    }
+    lastTargetApiUrl = apiUrl;
     if (nextCursor) {
       lastNextCursor = nextCursor;
     }
@@ -1429,7 +1540,7 @@ async function scrapePageInSession(
           }>)
         : [];
       targetApiPagesReceived += 1;
-      hasMoreRemaining = Boolean(data.has_more);
+      hasMoreRemaining = data.has_more === true || Number(data.has_more) > 0;
 
       for (const rawMix of rawMixes) {
         const mixId = String(rawMix.mix_id || '').trim();
@@ -1462,7 +1573,7 @@ async function scrapePageInSession(
     if (Array.isArray(data.aweme_list)) {
       rawItems = data.aweme_list as RawAweme[];
       targetApiPagesReceived += 1;
-      hasMoreRemaining = Boolean(data.has_more);
+      hasMoreRemaining = data.has_more === true || Number(data.has_more) > 0;
     } else if (data.aweme_detail && typeof data.aweme_detail === 'object') {
       rawItems = [data.aweme_detail as RawAweme];
       targetApiPagesReceived += 1;
@@ -1485,10 +1596,13 @@ async function scrapePageInSession(
       }
     }
 
+    const activityMatches = activity?.page(rawItems, activityTimeCursor(data, nextCursor));
     let nonPinnedCount = 0;
     let olderThanStartCount = 0;
 
     for (const raw of rawItems) {
+      const action = activityMatches?.get(raw);
+      if (activity && !action) continue;
       const media = parseAwemeToMedia(raw, options.quality);
       if (!media) continue;
 
@@ -1506,33 +1620,30 @@ async function scrapePageInSession(
         continue;
       }
 
-      if (options.startDate && !raw.is_top) {
+      if (!activity && options.startDate && !raw.is_top) {
         nonPinnedCount += 1;
         if (media.publishDate < options.startDate) {
           olderThanStartCount += 1;
         }
       }
 
-      if (!isWithinDateRange(media.publishDate, options.startDate, options.endDate)) {
+      if (!activity && !isWithinDateRange(media.publishDate, options.startDate, options.endDate)) {
         continue;
       }
-      if (!worksMap.has(media.awemeId)) {
-        worksMap.set(
-          media.awemeId,
-          mediaToDiscoveredWork(media, options.sourceUrl, options.mode),
-        );
+      const previous = worksMap.get(media.awemeId);
+      if (!previous || (previous.actionDateUncertain && !action?.actionDateUncertain)) {
+        worksMap.set(media.awemeId, {
+          ...mediaToDiscoveredWork(media, options.sourceUrl, options.mode),
+          ...action,
+        });
       }
     }
 
-    if (
-      options.target.kind === 'user_post' &&
-      options.startDate &&
-      nonPinnedCount > 0 &&
-      olderThanStartCount === nonPinnedCount
-    ) {
-      olderThanStartDatePages += 1;
-    } else if (nonPinnedCount > 0) {
-      olderThanStartDatePages = 0;
+    // Count date mismatches, not parse failures, duplicate works or empty responses.
+    if (activityMatches && rawItems.length) {
+      unmatchedPages = activityMatches.size === 0 ? unmatchedPages + 1 : 0;
+    } else if (options.target.kind === 'user_post' && options.startDate && nonPinnedCount > 0) {
+      unmatchedPages = olderThanStartCount === nonPinnedCount ? unmatchedPages + 1 : 0;
     }
 
     emitProgress();
@@ -1567,7 +1678,10 @@ async function scrapePageInSession(
       requestUrlMap.delete(reqId);
       const task = session
         .send('Network.getResponseBody', { requestId: reqId })
-        .then((res) => {
+        .then(async (res) => {
+          // Read the body before Chromium evicts it, defer parsing while paused.
+          await control?.wait();
+          if (!active) return;
           const body = String(res.body || '');
           const text = res.base64Encoded
             ? Buffer.from(body, 'base64').toString('utf8')
@@ -1586,8 +1700,12 @@ async function scrapePageInSession(
   });
 
   const flushBodyTasks = async () => {
+    // Responses can arrive during a pause. Include them before deciding whether
+    // to scroll again or retry the same cursor.
+    await control?.wait();
     if (bodyTasks.length > 0) {
       await Promise.allSettled(bodyTasks.splice(0, bodyTasks.length));
+      await control?.wait();
     }
   };
 
@@ -1601,14 +1719,15 @@ async function scrapePageInSession(
           : null;
 
   try {
+    await control?.wait();
     await session.send('Page.navigate', { url: targetUrl });
 
     if (tabToClick) {
       const hasShowTabHint = targetUrl.includes('showTab=');
-      const hydrateDeadline = Date.now() + 6_000;
-      const waitBeforeFallbackClickUntil = hasShowTabHint ? Date.now() + 1_600 : 0;
+      const hydrateDeadline = now() + 6_000;
+      const waitBeforeFallbackClickUntil = hasShowTabHint ? now() + 1_600 : 0;
       let clicked = false;
-      while (Date.now() < hydrateDeadline) {
+      while (now() < hydrateDeadline) {
         await sleep(300);
         await flushBodyTasks();
         if (
@@ -1620,7 +1739,8 @@ async function scrapePageInSession(
           break;
         }
         await dismissBlockingModals(session);
-        if (Date.now() >= waitBeforeFallbackClickUntil) {
+        await control?.wait();
+        if (now() >= waitBeforeFallbackClickUntil) {
           clicked = await clickUserHomepageTab(session, tabToClick);
           if (clicked) break;
         }
@@ -1632,20 +1752,21 @@ async function scrapePageInSession(
         inFlightTargetRequestIds.size === 0
       ) {
         await dismissBlockingModals(session);
+        await control?.wait();
         await clickUserHomepageTab(session, tabToClick);
       }
     }
 
     // Wait for initial JS hydration + first target API page
-    const initDeadline = Date.now() + 12_000;
-    const initStart = Date.now();
-    while (Date.now() < initDeadline) {
+    const initDeadline = now() + 12_000;
+    const initStart = now();
+    while (now() < initDeadline) {
       await sleep(200);
       await flushBodyTasks();
       if (
         targetApiPagesReceived > 0 ||
         loginRequired ||
-        (emptyBlockedResponses > 0 && Date.now() - initStart > 3500)
+        (emptyBlockedResponses > 0 && now() - initStart > 3500)
       ) {
         break;
       }
@@ -1657,7 +1778,7 @@ async function scrapePageInSession(
       options.target.kind === 'user_mix_list' ? mixesMap.size : worksMap.size;
 
     if (options.paginate && !loginRequired) {
-      const crawlDeadline = Date.now() + MAX_CRAWL_DURATION_MS;
+      const crawlDeadline = now() + MAX_CRAWL_DURATION_MS;
       let idleRounds = 0;
       let scrollCount = 0;
       let prevMaxScrollHeight = 0;
@@ -1665,7 +1786,7 @@ async function scrapePageInSession(
       let usingXhrContinuation = false;
       const triedCursors = new Set<string>();
 
-      while (Date.now() < crawlDeadline && scrollCount < MAX_SCROLL_ROUNDS) {
+      while (now() < crawlDeadline && scrollCount < MAX_SCROLL_ROUNDS) {
         await flushBodyTasks();
 
         if (loginRequired) break;
@@ -1683,11 +1804,28 @@ async function scrapePageInSession(
         ) {
           break;
         }
-        if (olderThanStartDatePages >= 2 && inFlightTargetRequestIds.size === 0) {
-          break;
-        }
-        if (collectedCount() === 0 && emptyBlockedResponses >= 3) {
-          break;
+        if (collectedCount() === 0 && emptyBlockedResponses >= 3) break;
+
+        if (needsDateDecision() && hasMoreRemaining) {
+          if (!options.onDatePause) {
+            warnings.push('连续两页没有符合日期条件的作品，已结束当前列表解析。');
+            break;
+          }
+          if (activity?.boundaries.length && lastTargetApiUrl && !inFlightTargetRequestIds.size) {
+            // Boundary reads must not be processed as regular list pages.
+            active = false;
+            try {
+              await resolveActivityBoundaries(session, lastTargetApiUrl, activity, worksMap, control);
+              activity.boundaries.length = 0;
+            } finally {
+              active = true;
+            }
+          }
+          await options.onDatePause([...worksMap.values()], publishWarning());
+          unmatchedPages = 0;
+          idleRounds = 0;
+          emitProgress('正在从下一页继续解析…');
+          continue;
         }
 
         const beforePages = targetApiPagesReceived;
@@ -1702,16 +1840,18 @@ async function scrapePageInSession(
           session,
           options.target.kind,
           shouldNudge,
+          needsDateDecision,
+          control,
         );
         scrollCount += 1;
 
         // Event-driven wait: resume promptly once a new target page arrives and settles,
         // or wait longer if a target API request is actively in-flight.
-        const minWaitUntil = Date.now() + 350;
-        const normalWaitDeadline = Date.now() + 1_500;
-        const inFlightWaitDeadline = Date.now() + 3_500;
+        const minWaitUntil = now() + 350;
+        const normalWaitDeadline = now() + 1_500;
+        const inFlightWaitDeadline = now() + 3_500;
 
-        while (Date.now() < inFlightWaitDeadline) {
+        while (!needsDateDecision() && now() < inFlightWaitDeadline) {
           await sleep(100);
           await flushBodyTasks();
 
@@ -1732,16 +1872,17 @@ async function scrapePageInSession(
             break;
           }
           if (
-            Date.now() >= normalWaitDeadline &&
+            now() >= normalWaitDeadline &&
             inFlightTargetRequestIds.size === 0
           ) {
             break;
           }
-          if (Date.now() >= minWaitUntil && scrollRes.reachedBottomText && inFlightTargetRequestIds.size === 0 && targetApiPagesReceived > 0 && !hasMoreRemaining) {
+          if (now() >= minWaitUntil && scrollRes.reachedBottomText && inFlightTargetRequestIds.size === 0 && targetApiPagesReceived > 0 && !hasMoreRemaining) {
             break;
           }
         }
 
+        if (needsDateDecision() && hasMoreRemaining) continue;
         const pageAdvanced =
           targetApiPagesReceived > beforePages || collectedCount() > beforeCount;
         const heightExpanded = scrollRes.maxScrollHeight > prevMaxScrollHeight + 24;
@@ -1780,6 +1921,7 @@ async function scrapePageInSession(
           );
           if (nextPath) {
             const pagesBeforeXhr = targetApiPagesReceived;
+            await control?.wait();
             const xhrText = await fetchNextCursorViaInPageXhr(session, nextPath);
             await sleep(150);
             await flushBodyTasks();
@@ -1793,6 +1935,7 @@ async function scrapePageInSession(
             }
 
             if (targetApiPagesReceived > pagesBeforeXhr) {
+              if (needsDateDecision()) continue;
               usingXhrContinuation = true;
               idleRounds = 0;
               await sleep(450);
@@ -1819,6 +1962,22 @@ async function scrapePageInSession(
     }
 
     await flushBodyTasks();
+
+    if (activity) {
+      // Boundary reads are separate lookups, not additional pages in this feed.
+      active = false;
+      if (activity.boundaries.length && lastTargetApiUrl) {
+        emitProgress(`正在确定${activity.label}日期范围内的作品…`);
+        await resolveActivityBoundaries(session, lastTargetApiUrl, activity, worksMap, control);
+      }
+      warnings.push(...publishWarning());
+      const uncertain = [...worksMap.values()].filter((work) => work.actionDateUncertain).length;
+      if (uncertain) {
+        warnings.push(`${uncertain} 个作品的${activity.label}时间无法确定，已保留在预览中，默认不勾选，直接下载也会跳过。`);
+      } else if (targetApiPagesReceived && !worksMap.size && !loginRequired && !warnings.length) {
+        warnings.push(`所选日期内没有找到${activity.label}的作品。`);
+      }
+    }
 
     // DOM fallback for user_mix_list: pick up any /collection/<id> links rendered on the 合集 tab
     if (options.target.kind === 'user_mix_list' && mixesMap.size === 0) {
@@ -1861,7 +2020,8 @@ async function scrapePageInSession(
 
     // Secondary DOM safety net for works: scoped to the primary content container,
     // and strictly filtered by target author / awemeId.
-    if (options.target.kind !== 'user_mix_list' && worksMap.size === 0) {
+    // DOM links only contain publication metadata, never the account's action time.
+    if (!activity && options.target.kind !== 'user_mix_list' && worksMap.size === 0) {
       const domSelector =
         options.target.kind === 'user_post'
           ? '[data-e2e="user-post-list"] a[href*="/video/"], [data-e2e="user-post-list"] a[href*="/note/"], #douyin-right-container a[href*="/video/"], #douyin-right-container a[href*="/note/"]'
@@ -1904,6 +2064,8 @@ async function scrapePageInSession(
           awemeId,
           options.quality,
           options.cookieString,
+          false,
+          control,
         );
         if (!media) continue;
         const check = shouldAcceptWorkForTarget(
@@ -1983,6 +2145,7 @@ async function scrapePageViaChromium(
   targetUrl: string,
   options: ScrapeOptions,
 ): Promise<PageScrapeResult> {
+  await options.control?.wait();
   const session = await openCdpSession();
   try {
     await prepareCdpSession(session, options.cookieString);
@@ -1997,7 +2160,9 @@ async function scrapeUserMixesViaChromium(
   settings: BatchSettings,
   sourceUrl: string,
   onProgress?: (update: ScrapeProgressUpdate) => void,
+  control?: DiscoveryControl,
 ): Promise<PageScrapeResult> {
+  await control?.wait();
   const isSelf = isSelfUserTarget(secUid);
   const expectedSecUid = isSelf ? undefined : secUid;
   const session = await openCdpSession();
@@ -2011,6 +2176,7 @@ async function scrapeUserMixesViaChromium(
         quality: settings.videoQuality,
         cookieString: settings.cookieString,
         mode: 'mix',
+        control,
         maxItems: 0,
         startDate: settings.startDate,
         endDate: settings.endDate,
@@ -2054,6 +2220,7 @@ async function scrapeUserMixesViaChromium(
         quality: settings.videoQuality,
         cookieString: settings.cookieString,
         mode: 'mix',
+        control,
         maxItems: remaining,
         startDate: settings.startDate,
         endDate: settings.endDate,
@@ -2115,8 +2282,9 @@ async function scrapeUserMixesViaChromium(
 export async function discoverWorksForLink(
   link: ParsedLink,
   settings: BatchSettings,
-  options?: { onProgress?: (update: ScrapeProgressUpdate) => void },
+  options?: Pick<ScrapeOptions, 'control' | 'onProgress' | 'onDatePause'>,
 ): Promise<DiscoveryResult> {
+  const control = options?.control;
   const warnings: string[] = [];
   const resolvedUrl = link.resolvedUrl || link.originalUrl;
 
@@ -2140,6 +2308,7 @@ export async function discoverWorksForLink(
       settings.videoQuality,
       settings.cookieString,
       link.type === 'gallery',
+      control,
     );
 
     const shareRawVideo = shareMedia?.raw?.video as { bit_rate?: unknown[] } | undefined;
@@ -2177,6 +2346,7 @@ export async function discoverWorksForLink(
     let cdpRequiresCookie = false;
     try {
       const cdpRes = await scrapePageViaChromium(targetDesktopUrl, {
+        control,
         quality: settings.videoQuality,
         cookieString: settings.cookieString,
         mode: 'post',
@@ -2285,6 +2455,7 @@ export async function discoverWorksForLink(
           settings,
           resolvedUrl,
           modeProgress,
+          control,
         );
       } else {
         const targetKind: ScrapeTargetKind =
@@ -2301,6 +2472,7 @@ export async function discoverWorksForLink(
               ? `${baseUserUrl}?showTab=favorite_collection`
               : baseUserUrl;
         cdpRes = await scrapePageViaChromium(navUrl, {
+          control,
           quality: settings.videoQuality,
           cookieString: settings.cookieString,
           mode,
@@ -2315,9 +2487,13 @@ export async function discoverWorksForLink(
             strictAuthorFilter: targetKind === 'user_post',
           },
           onProgress: modeProgress,
+          onDatePause: options?.onDatePause
+            ? (partial, notes) => options.onDatePause!(mergePreview(allWorks, partial), [...warnings, ...notes])
+            : undefined,
         });
       }
 
+      warnings.push(...cdpRes.warnings);
       if (cdpRes.profile && cdpRes.profile.nickname) {
         finalProfile = cdpRes.profile;
       }
@@ -2326,7 +2502,8 @@ export async function discoverWorksForLink(
       }
       totalFilteredOtherAuthor += cdpRes.filteredOtherAuthorCount;
       for (const w of cdpRes.works) {
-        if (!allWorks.has(w.awemeId)) {
+        const previous = allWorks.get(w.awemeId);
+        if (!previous || (previous.actionDateUncertain && !w.actionDateUncertain)) {
           allWorks.set(w.awemeId, w);
         }
       }
@@ -2341,7 +2518,10 @@ export async function discoverWorksForLink(
       : finalProfile?.awemeCount || 0;
     const authorLabel = finalProfile?.nickname || (isSelf ? '当前登录账号' : secUid.slice(-8));
 
-    if (works.length === 0) {
+    const activityRange = Boolean((settings.startDate || settings.endDate) &&
+      activeModes.some((mode) => mode === 'like' || mode === 'collect'));
+    const filteredEmpty = activityRange && warnings.length > 0 && !requiresCookie;
+    if (works.length === 0 && !filteredEmpty) {
       if (requiresCookie || !settings.cookieString.trim()) {
         warnings.push(
           isLikeOnly
@@ -2356,7 +2536,7 @@ export async function discoverWorksForLink(
         );
       }
     } else if (
-      activeModes.includes('post') &&
+      !activityRange && activeModes.includes('post') &&
       totalExpected > 0 &&
       works.length < totalExpected &&
       settings.maxItemsPerMode === 0
@@ -2369,7 +2549,7 @@ export async function discoverWorksForLink(
         `博主「${authorLabel}」主页标称 ${totalExpected} 个作品，本次共解析到 ${works.length} 个（视频 ${videoCount} / 图文 ${galleryCount}）${filterNote}。部分作品可能因日期筛选、私密/仅互关状态或风控分页上限未返回。`,
       );
     } else if (
-      isLikeOnly &&
+      !activityRange && isLikeOnly &&
       totalExpected > 0 &&
       works.length < totalExpected &&
       settings.maxItemsPerMode === 0
@@ -2383,7 +2563,7 @@ export async function discoverWorksForLink(
       works,
       profile: finalProfile,
       warnings,
-      requiresCookie: works.length === 0 && (requiresCookie || !settings.cookieString.trim()),
+      requiresCookie: works.length === 0 && !filteredEmpty && (requiresCookie || !settings.cookieString.trim()),
     };
   }
 
@@ -2392,6 +2572,7 @@ export async function discoverWorksForLink(
       buildCanonicalDouyinUrl(link.type, link.targetId) || resolvedUrl;
     const isCollection = link.type === 'collection';
     const cdpRes = await scrapePageViaChromium(targetDesktopUrl, {
+      control,
       quality: settings.videoQuality,
       cookieString: settings.cookieString,
       mode: isCollection ? 'mix' : 'music',

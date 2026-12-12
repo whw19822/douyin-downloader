@@ -81,6 +81,7 @@ const VALID_SEC_UID_RE = /^[A-Za-z0-9._~+=-]+$/;
 const DIGITS_ONLY_RE = /^\d+$/;
 
 export interface ShortUrlResolveOptions {
+  beforeRequest?: () => Promise<void>;
   cookieString?: string;
   maxRedirects?: number;
   timeoutMs?: number;
@@ -553,6 +554,7 @@ export async function resolveShortUrlRedirect(
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop < maxRedirects; hop += 1) {
+    await options.beforeRequest?.();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;

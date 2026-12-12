@@ -1,6 +1,6 @@
 import { GalleryHorizontalEnd } from 'lucide-react';
 
-export function EmptyPreview({ discovering }: { discovering: boolean }) {
+export function EmptyPreview({ discovering, paused }: { discovering: boolean; paused: boolean }) {
   return (
     <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111622] p-5">
       <h2 className="flex items-center gap-2 font-semibold">
@@ -26,7 +26,7 @@ export function EmptyPreview({ discovering }: { discovering: boolean }) {
           <path d="M144 6v14m-7-7h14M13 47v8m-4-4h8" stroke="#fb7185" strokeWidth="2" strokeLinecap="round"/>
           <circle cx="148" cy="69" r="3" stroke="#94a3b8" strokeWidth="2"/>
         </svg>
-        <p className="mt-3 text-sm font-semibold">{discovering ? '正在获取作品…' : '等待解析链接'}</p>
+        <p className="mt-3 text-sm font-semibold">{paused ? '解析已暂停' : discovering ? '正在获取作品…' : '等待解析链接'}</p>
         <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">解析后可预览封面，按视频、图文或关键词选择作品</p>
       </div>
     </section>

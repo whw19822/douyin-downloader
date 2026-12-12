@@ -19,8 +19,11 @@ import {
   ChevronDown,
   Link2,
   Loader2,
+  Pause,
+  Play,
   RefreshCw,
   Search,
+  Square,
   Trash2,
 } from 'lucide-react';
 import {
@@ -29,6 +32,7 @@ import {
   generateConfigYaml,
 } from '../lib/batchRules';
 import {
+  controlDiscoveryApi,
   getDiscoverySessionApi,
   getGdriveDesktopStatusApi,
   inspectLinksApi,
@@ -94,9 +98,15 @@ export function BatchDownloaderView({
   const [resolvedLinks, setResolvedLinks] = useState<ParsedLink[] | null>(null);
   const [resolving, setResolving] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [changingPause, setChangingPause] = useState(false);
+  const [autoDownload, setAutoDownload] = useState(false);
+  const activeSession = useRef<string | null>(null);
+  const controlVersion = useRef(0);
   const [discoveryId, setDiscoveryId] = useState<string | null>(null);
   const [discoveryProgress, setDiscoveryProgress] =
     useState<DiscoverySessionResponse | null>(null);
+  const paused = discovering && discoveryProgress?.status === 'paused';
+  const datePaused = paused && Boolean(discoveryProgress?.previewId);
   const [discoveredWorks, setDiscoveredWorks] = useState<DiscoveredWork[]>([]);
   const [previewLimit, setPreviewLimit] = useState(100);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -221,6 +231,7 @@ export function BatchDownloaderView({
   useEffect(() => {
     revision.current++;
     setDiscovering(false);
+    setChangingPause(false);
     setResolving(false);
     setResolvedLinks(null);
     setDiscoveryId(null);
@@ -231,6 +242,11 @@ export function BatchDownloaderView({
     setDiscoveryWarnings([]);
     setNeedsCookieHint(false);
     setPreviewQuery('');
+    return () => {
+      const id = activeSession.current;
+      activeSession.current = null;
+      if (id) void controlDiscoveryApi(id, 'cancel').catch(() => undefined);
+    };
   }, [discoveryKey]);
 
   const handleInputChange = (val: string) => {
@@ -259,7 +275,44 @@ export function BatchDownloaderView({
     }
   };
 
-  const handleDeepDiscover = async () => {
+  const toggleDiscoveryPause = async () => {
+    const id = activeSession.current;
+    if (!id || changingPause) return;
+    setChangingPause(true);
+    try {
+      const { status } = await controlDiscoveryApi(id, paused ? 'resume' : 'pause');
+      if (activeSession.current !== id) return;
+      controlVersion.current++;
+      if (status === 'running' || status === 'paused') {
+        setDiscoveryProgress((prev) => prev?.sessionId === id
+          ? { ...prev, status, previewId: status === 'paused' ? prev.previewId : undefined,
+              stageMessage: status === 'running' ? '正在继续解析…' : prev.stageMessage }
+          : prev);
+      }
+    } catch (err) {
+      if (activeSession.current === id) onNotify(err instanceof Error ? err.message : '操作失败，请重试');
+    } finally {
+      if (activeSession.current === id) setChangingPause(false);
+    }
+  };
+
+  const cancelDiscovery = async () => {
+    const id = activeSession.current;
+    if (!id) return;
+    // Invalidate the poll first so a late result cannot start a direct download.
+    revision.current++;
+    activeSession.current = null;
+    setDiscovering(false);
+    setChangingPause(false);
+    setDiscoveryProgress(null);
+    try {
+      await controlDiscoveryApi(id, 'cancel');
+    } catch {
+      onNotify('已退出本次解析，未能确认后台是否停止');
+    }
+  };
+
+  const handleDeepDiscover = async (direct = false) => {
     if (supportedLinks.length === 0) {
       onNotify('请先粘贴有效的抖音主页、视频、图文或合集链接');
       return;
@@ -268,24 +321,68 @@ export function BatchDownloaderView({
     const current = () => mountedRef.current && request === revision.current;
     setPreviewQuery('');
     setDiscovering(true);
+    setAutoDownload(direct);
+    setChangingPause(false);
     setDiscoveryProgress(null);
     setDiscoveryWarnings([]);
     setNeedsCookieHint(false);
     try {
-      const initial = await startDiscoveryApi(rawInput, settings);
-      if (!current()) return;
+      const urls = direct ? supportedLinks.map((l) => l.resolvedUrl || l.originalUrl) : undefined;
+      const initial = await startDiscoveryApi(urls?.join('\n') ?? rawInput, settings);
+      if (!current()) {
+        void controlDiscoveryApi(initial.sessionId, 'cancel').catch(() => undefined);
+        return;
+      }
+      activeSession.current = initial.sessionId;
       setDiscoveryProgress(initial);
 
       let latest = initial;
-      while (latest.status === 'running' && current()) {
-        await new Promise((r) => setTimeout(r, 400));
+      let previewId: string | undefined;
+      let previousWorks = new Set<string>();
+      const applyPreview = (res: NonNullable<DiscoverySessionResponse['result']>) => {
+        const previous = previousWorks;
+        previousWorks = new Set(res.works.map((w) => w.awemeId));
+        setDiscoveryId(res.discoveryId);
+        setResolvedLinks(res.links);
+        setDiscoveredWorks(res.works);
+        if (!previewId) setPreviewLimit(100);
+        setProfiles(res.profiles);
+        setDiscoveryWarnings(res.warnings);
+        setNeedsCookieHint(res.requiresCookie);
+        setSelectedIds((currentSelection) => new Set(res.works
+          .filter((w) => previous.has(w.awemeId) ? currentSelection.has(w.awemeId) : !w.actionDateUncertain)
+          .map((w) => w.awemeId)));
+      };
+      let failedPolls = 0;
+      while ((latest.status === 'running' || latest.status === 'paused') && current()) {
+        await new Promise((r) => setTimeout(r, latest.status === 'paused' ? 1500 : 400));
         if (!current()) return;
-        latest = await getDiscoverySessionApi(initial.sessionId);
+        const version = controlVersion.current;
+        try {
+          latest = await getDiscoverySessionApi(initial.sessionId, previewId);
+          failedPolls = 0;
+        } catch (err) {
+          if (!current()) return;
+          if (++failedPolls >= 3) throw err;
+          continue;
+        }
         if (!current()) return;
+        // A poll started before a pause/resume acknowledgement may be stale.
+        if (version !== controlVersion.current && (latest.status === 'running' || latest.status === 'paused')) continue;
+        if (latest.status === 'paused' && latest.previewId && latest.result && latest.previewId !== previewId) {
+          applyPreview(latest.result);
+          previewId = latest.previewId;
+          // A partial result needs an explicit download choice, even for direct mode.
+          setAutoDownload(false);
+          onNotify(latest.stageMessage);
+        }
         setDiscoveryProgress(latest);
       }
 
       if (!current()) return;
+      activeSession.current = null;
+      setDiscovering(false);
+      if (latest.status === 'cancelled') return;
 
       if (latest.status === 'error') {
         throw new Error(latest.error || '作品列表解析失败');
@@ -296,14 +393,15 @@ export function BatchDownloaderView({
         throw new Error('解析会话已结束但未返回结果，请重试');
       }
 
-      setDiscoveryId(res.discoveryId);
-      setResolvedLinks(res.links);
-      setDiscoveredWorks(res.works);
-      setPreviewLimit(100);
-      setProfiles(res.profiles);
-      setDiscoveryWarnings(res.warnings);
-      setNeedsCookieHint(res.requiresCookie);
-      setSelectedIds(new Set(res.works.map((w) => w.awemeId)));
+      applyPreview(res);
+      if (direct && !previewId && res.works.some((w) => !w.actionDateUncertain)) {
+        await onSubmitBatch({ discoveryId: res.discoveryId, urls });
+        return;
+      }
+      if (direct && !previewId && res.works.length > 0) {
+        onNotify('无法确定作品的操作日期，请在预览中手动勾选');
+        return;
+      }
 
       const videos = res.works.filter((w) => w.type === 'video').length;
       const galleries = res.works.filter((w) => w.type === 'gallery').length;
@@ -318,6 +416,9 @@ export function BatchDownloaderView({
       }
     } catch (err) {
       if (current()) {
+        const id = activeSession.current;
+        activeSession.current = null;
+        if (id) void controlDiscoveryApi(id, 'cancel').catch(() => undefined);
         onNotify(err instanceof Error ? err.message : '作品列表解析失败');
       }
     } finally {
@@ -410,6 +511,10 @@ export function BatchDownloaderView({
         onNotify('请至少勾选一个已解析的作品后再开始下载');
         return;
       }
+      if (datePaused) {
+        // Keep the cached snapshot but release the live browser and stop polling.
+        void cancelDiscovery();
+      }
       if (discoveryId) {
         await onSubmitBatch({
           discoveryId,
@@ -425,11 +530,13 @@ export function BatchDownloaderView({
       onNotify('请先粘贴有效的抖音链接');
       return;
     }
-    await onSubmitBatch({
-      urls: supportedLinks.map((l) => l.resolvedUrl || l.originalUrl),
-    });
+    await handleDeepDiscover(true);
   };
 
+  const hasActivityList = settings.modes.some((mode) => mode === 'like' || mode === 'collect') ||
+    supportedLinks.some((link) => /[?&]showTab=(like|favorite_collection)(&|$)/i.test(link.resolvedUrl || link.originalUrl));
+  const showActivityDate = Boolean((settings.startDate || settings.endDate) &&
+    discoveredWorks.some((work) => work.mode === 'like' || work.mode === 'collect'));
   const dateError = Boolean(settings.startDate && settings.endDate && settings.startDate > settings.endDate);
   const noArtifacts = ![settings.includeVideo, settings.includeCover, settings.includeMusic,
     settings.includeAvatar, settings.includeJson].some(Boolean);
@@ -544,32 +651,62 @@ export function BatchDownloaderView({
                 {clientParsed.duplicatesRemoved ? `已去重 ${clientParsed.duplicatesRemoved} 条` : '⌘ / Ctrl + Enter 解析'}
               </span>
             </div>
+            {hasActivityList && (settings.startDate || settings.endDate) && !dateError && (
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                优先按点赞或收藏时间筛选，缺失时按发布日期（北京时间） · {settings.startDate || '不限'} 至 {settings.endDate || '不限'}
+              </p>
+            )}
             {(dateError || noArtifacts) && (
               <p role="alert" className="text-rose-700 dark:text-rose-300 text-sm">
                 {dateError ? '起始日期不能晚于截止日期' : '请至少选择一项下载内容'}
               </p>
             )}
-            <div className="grid grid-cols-2 gap-3">
-              <button type="button" disabled={busy || dateError || !supportedLinks.length}
-                onClick={handleDeepDiscover}
-                className="inline-flex justify-center items-center gap-2 h-11 text-sm font-semibold border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl disabled:opacity-60">
-                {discovering ? <Loader2 size={17} className="animate-spin" /> : <Search size={17} />}
-                {discovering ? '解析中…' : '解析预览'}
-              </button>
-              <button type="button" disabled={busy || dateError || noArtifacts ||
-                (discoveredWorks.length ? !selectedWorks.length : !supportedLinks.length)}
-                onClick={handleStartDownload}
-                className="inline-flex justify-center items-center gap-2 h-11 text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700 rounded-xl disabled:bg-rose-700/75 dark:disabled:bg-rose-800">
-                {submitting ? <Loader2 size={17} className="animate-spin" /> : <Download size={17} />}
-                {submitting ? '提交中…' : discoveredWorks.length ? `下载已选 (${selectedWorks.length})` : '直接下载'}
-              </button>
-            </div>
+            {discovering ? (
+              <div className="grid grid-cols-2 gap-3">
+                <button type="button" onClick={toggleDiscoveryPause}
+                  disabled={!discoveryProgress || changingPause}
+                  className="inline-flex items-center justify-center gap-2 h-11 rounded-xl bg-rose-600 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-60">
+                  {!discoveryProgress || changingPause ? <Loader2 size={17} className="animate-spin" />
+                    : paused ? <Play size={17} /> : <Pause size={17} />}
+                  {!discoveryProgress ? '正在启动…' : changingPause ? (paused ? '正在继续…' : '正在暂停…')
+                    : paused ? '继续解析' : '暂停解析'}
+                </button>
+                {datePaused ? (
+                  <button type="button" onClick={handleStartDownload}
+                    disabled={changingPause || submitting || noArtifacts || !selectedWorks.length}
+                    className="inline-flex items-center justify-center gap-2 h-11 rounded-xl bg-slate-900 dark:bg-slate-700 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60">
+                    <Download size={17} /> 下载已选 ({selectedWorks.length})
+                  </button>
+                ) : (
+                  <button type="button" onClick={cancelDiscovery} disabled={!discoveryProgress}
+                    className="inline-flex items-center justify-center gap-2 h-11 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60">
+                    <Square size={15} /> 取消解析
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-3">
+                <button type="button" disabled={busy || dateError || !supportedLinks.length}
+                  onClick={() => void handleDeepDiscover()}
+                  className="inline-flex justify-center items-center gap-2 h-11 text-sm font-semibold border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl disabled:opacity-60">
+                  <Search size={17} /> 解析预览
+                </button>
+                <button type="button" disabled={busy || dateError || noArtifacts ||
+                  (discoveredWorks.length ? !selectedWorks.length : !supportedLinks.length)}
+                  onClick={handleStartDownload}
+                  className="inline-flex justify-center items-center gap-2 h-11 text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700 rounded-xl disabled:bg-rose-700/75 dark:disabled:bg-rose-800">
+                  {submitting ? <Loader2 size={17} className="animate-spin" /> : <Download size={17} />}
+                  {submitting ? '提交中…' : discoveredWorks.length ? `下载已选 (${selectedWorks.length})` : '直接下载'}
+                </button>
+              </div>
+            )}
 
             {discovering && discoveryProgress && (
               <div className="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/80 dark:bg-[#0B0F17] px-3.5 py-2.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
-                    {discoveryProgress.stageMessage}
+                  <span role="status" className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
+                    {datePaused ? discoveryProgress.stageMessage :
+                      paused ? `解析已暂停，已获取 ${discoveryProgress.discoveredCount} 个作品` : discoveryProgress.stageMessage}
                   </span>
                   <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                     视频 {discoveryProgress.videoCount} · 图文{' '}
@@ -594,7 +731,7 @@ export function BatchDownloaderView({
                   {discoveryProgress.expectedTotal &&
                   discoveryProgress.expectedTotal > 0 ? (
                     <div
-                      className="h-full bg-rose-600 transition-all duration-300"
+                      className={`h-full transition-all duration-300 ${paused ? 'bg-amber-500' : 'bg-rose-600'}`}
                       style={{
                         width: `${Math.min(
                           100,
@@ -610,9 +747,23 @@ export function BatchDownloaderView({
                       }}
                     />
                   ) : (
-                    <div className="h-full w-1/3 bg-rose-600/80 rounded-full animate-pulse" />
+                    <div className={`h-full w-1/3 rounded-full ${paused ? 'bg-amber-500' : 'bg-rose-600/80 animate-pulse'}`} />
                   )}
                 </div>
+                {datePaused ? (
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <p className="text-slate-600 dark:text-slate-400">
+                      {discoveredWorks.length ? '后面可能还有符合条件的作品。下载已选将结束本次解析。' : '暂未找到符合条件的作品，可以从下一页继续查找。'}
+                    </p>
+                    <button type="button" onClick={cancelDiscovery} disabled={changingPause}
+                      className="shrink-0 font-semibold underline underline-offset-4">结束解析</button>
+                  </div>
+                ) : (paused || autoDownload) && (
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    {paused && '进度已保留。刷新页面或修改解析条件会丢失本次进度。'}
+                    {autoDownload && '解析完成后将自动开始下载。'}
+                  </p>
+                )}
               </div>
             )}
 
@@ -673,7 +824,7 @@ export function BatchDownloaderView({
           </section>
 
           {!profiles.length && !discoveryWarnings.length && !discoveredWorks.length && (
-            <EmptyPreview discovering={discovering} />
+            <EmptyPreview discovering={discovering} paused={paused} />
           )}
           {(profiles.length > 0 || discoveryWarnings.length > 0 || discoveredWorks.length > 0) && (
             <section className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
@@ -770,7 +921,7 @@ export function BatchDownloaderView({
                         <th className="py-2.5 px-3 font-medium">封面与作品标题</th>
                         <th className="py-2.5 px-3 font-medium whitespace-nowrap">类型</th>
                         <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
-                          发布日期
+                          {showActivityDate ? '操作日期 / 发布日期' : '发布日期'}
                         </th>
                       </tr>
                     </thead>
@@ -835,6 +986,12 @@ export function BatchDownloaderView({
                                 : '无水印视频'}
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                              {showActivityDate && (work.mode === 'like' || work.mode === 'collect') && (
+                                <div className={work.actionDateUncertain ? 'text-amber-700 dark:text-amber-400' : 'text-slate-800 dark:text-slate-200'}>
+                                  {work.filteredByPublishDate ? '按发布日期筛选' :
+                                    `${work.mode === 'like' ? '点赞' : '收藏'} ${work.actionDateUncertain ? '时间待确认' : work.actionDate || '在范围内'}`}
+                                </div>
+                              )}
                               {work.publishDate}
                             </td>
                           </tr>
@@ -1272,16 +1429,21 @@ export function BatchDownloaderView({
 
           <details className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-4">
             <summary className="flex items-center gap-2 text-sm font-medium">日期、体积与并发
-              <span className="ml-auto text-xs text-slate-500 dark:text-slate-400">{settings.concurrency} 路并发</span>
+              <span className="ml-auto text-xs text-slate-500 dark:text-slate-400">
+                {settings.startDate || settings.endDate ? '已设日期 · ' : ''}{settings.concurrency} 路并发
+              </span>
               <ChevronDown size={16} />
             </summary>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              喜欢和收藏优先使用操作时间，缺失时按发布日期筛选。连续两页不符合日期条件时，可继续解析或下载已选作品。
+            </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label
                 htmlFor="start-date-input"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                起始发布日期（可选）
+                起始日期（含当天）
               </label>
               <input
                 id="start-date-input"
@@ -1299,7 +1461,7 @@ export function BatchDownloaderView({
                 htmlFor="end-date-input"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                截止发布日期（含当天）
+                截止日期（含当天）
               </label>
               <input
                 id="end-date-input"
