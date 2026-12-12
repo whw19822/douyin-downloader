@@ -3,6 +3,8 @@ import type {
   BatchJob,
   BatchSettings,
   DiscoveredWork,
+  DiscoveryAction,
+  DiscoveryStatus,
   HotBoardItem,
   ParsedLink,
   UiPreferences,
@@ -56,7 +58,8 @@ export interface DiscoveryResultPayload {
 
 export interface DiscoverySessionResponse {
   sessionId: string;
-  status: 'running' | 'done' | 'error';
+  status: DiscoveryStatus;
+  previewId?: string;
   discoveredCount: number;
   videoCount: number;
   galleryCount: number;
@@ -77,9 +80,16 @@ export function startDiscoveryApi(rawText: string, settings: BatchSettings) {
   });
 }
 
-export function getDiscoverySessionApi(sessionId: string) {
+export function getDiscoverySessionApi(sessionId: string, previewId?: string) {
   return requestJson<DiscoverySessionResponse>(
-    `/api/discover/${encodeURIComponent(sessionId)}`,
+    `/api/discover/${encodeURIComponent(sessionId)}${previewId ? `?previewId=${encodeURIComponent(previewId)}` : ''}`,
+  );
+}
+
+export function controlDiscoveryApi(sessionId: string, action: DiscoveryAction) {
+  return requestJson<{ status: DiscoveryStatus }>(
+    `/api/discover/${encodeURIComponent(sessionId)}/${action}`,
+    { method: 'POST', keepalive: action === 'cancel' },
   );
 }
 

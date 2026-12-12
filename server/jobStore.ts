@@ -9,6 +9,7 @@ import {
 } from '../src/lib/batchRules';
 import { renderNamingTemplate } from '../src/lib/naming';
 import { parseBatchInput, resolveParsedLinks } from '../src/lib/urlParser';
+import { DiscoveryControl } from './discoveryControl';
 import {
   DEFAULT_BATCH_SETTINGS,
   DEFAULT_UI_PREFERENCES,
@@ -16,6 +17,8 @@ import {
   type BatchJob,
   type BatchSettings,
   type DiscoveredWork,
+  type DiscoveryAction,
+  type DiscoveryStatus,
   type DownloadMode,
   type JobItem,
   type ParsedLink,
@@ -23,6 +26,7 @@ import {
 } from '../src/lib/types';
 import {
   discoverWorksForLink,
+  mergePreview,
   fetchSingleAwemeBySharePage,
   type CreatorProfileSummary,
   type ScrapeProgressUpdate,
@@ -193,7 +197,8 @@ export interface DiscoveryResultPayload {
 
 export interface DiscoverySessionState {
   sessionId: string;
-  status: 'running' | 'done' | 'error';
+  status: DiscoveryStatus;
+  previewId?: string;
   discoveredCount: number;
   videoCount: number;
   galleryCount: number;
@@ -251,8 +256,8 @@ export class BatchJobStore {
   private itemAbortControllers = new Map<string, AbortController>();
   private cancelledJobs = new Set<string>();
   private cancelledItems = new Set<string>();
-  private discoveryCache = new Map<string, DiscoveredWork[]>();
-  private discoverySessions = new Map<string, DiscoverySessionState>();
+  private discoveryCache = new Map<string, { works: DiscoveredWork[]; warnings: string[] }>();
+  private discoverySessions = new Map<string, { state: DiscoverySessionState; control: DiscoveryControl }>();
   private lastSummaryRefreshAt = new Map<string, number>();
   private persistStateTimer: ReturnType<typeof setTimeout> | null = null;
   private chromiumRefreshTail: Promise<void> = Promise.resolve();
@@ -635,9 +640,9 @@ export class BatchJobStore {
     );
   }
 
-  private cacheDiscoveredWorks(works: DiscoveredWork[]): string {
+  private cacheDiscoveredWorks(works: DiscoveredWork[], warnings: string[] = []): string {
     const discoveryId = `disc-${crypto.randomBytes(6).toString('hex')}`;
-    this.discoveryCache.set(discoveryId, works);
+    this.discoveryCache.set(discoveryId, { works, warnings });
     while (this.discoveryCache.size > MAX_DISCOVERY_CACHE_ENTRIES) {
       const oldestKey = this.discoveryCache.keys().next().value;
       if (!oldestKey) break;
@@ -647,12 +652,42 @@ export class BatchJobStore {
   }
 
   getDiscoverySession(sessionId: string): DiscoverySessionState | undefined {
-    return this.discoverySessions.get(sessionId);
+    const entry = this.discoverySessions.get(sessionId);
+    entry?.control.heartbeat();
+    return entry?.state;
   }
 
-  consumeDiscoverySession(sessionId: string): DiscoverySessionState | undefined {
-    const session = this.discoverySessions.get(sessionId);
+  controlDiscoverySession(sessionId: string, action: DiscoveryAction): DiscoveryStatus | undefined {
+    const entry = this.discoverySessions.get(sessionId);
+    if (!entry) return;
+    const { state, control } = entry;
+    if (state.status !== 'running' && state.status !== 'paused') return state.status;
+    if (action === 'cancel') {
+      state.status = 'cancelled';
+      state.stageMessage = '解析已取消';
+      control.cancel();
+    } else if (action === 'pause') {
+      control.pause();
+      state.status = 'paused';
+    } else {
+      control.resume();
+      state.status = 'running';
+    }
+    if (state.status !== 'paused') {
+      state.previewId = undefined;
+      state.result = undefined;
+    }
+    state.updatedAt = new Date().toISOString();
+    return state.status;
+  }
+
+  consumeDiscoverySession(sessionId: string, previewId?: string): DiscoverySessionState | undefined {
+    const session = this.getDiscoverySession(sessionId);
     if (!session) return undefined;
+    // A poll only needs to carry the full intermediate preview once.
+    if (session.status === 'paused' && previewId && previewId === session.previewId) {
+      return { ...session, result: undefined };
+    }
     if (session.status === 'done' && session.result) {
       const snapshot: DiscoverySessionState = { ...session };
       // Release large works array reference from session map once delivered to client;
@@ -682,14 +717,17 @@ export class BatchJobStore {
       updatedAt: new Date().toISOString(),
     };
 
-    this.discoverySessions.set(sessionId, state);
-    while (this.discoverySessions.size > MAX_DISCOVERY_SESSIONS) {
-      const oldestKey = this.discoverySessions.keys().next().value;
-      if (!oldestKey) break;
-      this.discoverySessions.delete(oldestKey);
+    if (this.discoverySessions.size >= MAX_DISCOVERY_SESSIONS) {
+      const finished = [...this.discoverySessions].find(([, entry]) =>
+        entry.state.status !== 'running' && entry.state.status !== 'paused');
+      if (!finished) throw new Error('已有多个解析任务，请先完成或取消其中一个');
+      this.discoverySessions.delete(finished[0]);
     }
+    const control = new DiscoveryControl();
+    this.discoverySessions.set(sessionId, { state, control });
 
     void this.discoverFromText(rawText, overrideSettings, (update) => {
+      if (state.status === 'cancelled') return;
       state.discoveredCount = update.discoveredCount;
       state.videoCount = update.videoCount;
       state.galleryCount = update.galleryCount;
@@ -701,8 +739,21 @@ export class BatchJobStore {
       state.totalLinks = update.totalLinks;
       state.stageMessage = update.stageMessage;
       state.updatedAt = new Date().toISOString();
+    }, control, async (preview) => {
+      await control.wait();
+      control.pause();
+      state.status = 'paused';
+      state.previewId = preview.discoveryId;
+      state.result = preview;
+      state.discoveredCount = preview.works.length;
+      state.galleryCount = preview.works.filter((w) => w.type === 'gallery').length;
+      state.videoCount = state.discoveredCount - state.galleryCount;
+      state.stageMessage = '连续两页没有符合日期条件的作品，已暂停解析。';
+      state.updatedAt = new Date().toISOString();
+      await control.wait();
     })
       .then((result) => {
+        if (state.status === 'cancelled') return;
         state.status = 'done';
         state.discoveredCount = result.works.length;
         state.videoCount = result.works.filter((w) => w.type !== 'gallery').length;
@@ -712,12 +763,16 @@ export class BatchJobStore {
         state.updatedAt = new Date().toISOString();
       })
       .catch((err) => {
+        if (state.status === 'cancelled') return;
         state.status = 'error';
+        state.previewId = undefined;
+        state.result = undefined;
         state.error =
           err instanceof Error ? err.message : '深度解析抖音作品列表失败';
         state.stageMessage = state.error;
         state.updatedAt = new Date().toISOString();
-      });
+      })
+      .finally(() => control.resume());
 
     return { ...state };
   }
@@ -735,6 +790,8 @@ export class BatchJobStore {
       totalLinks: number;
       stageMessage: string;
     }) => void,
+    control?: DiscoveryControl,
+    onDatePause?: (preview: DiscoveryResultPayload) => Promise<void>,
   ): Promise<DiscoveryResultPayload> {
     this.ensureInitialized();
     const merged: BatchSettings =
@@ -754,6 +811,7 @@ export class BatchJobStore {
     });
 
     const resolvedLinks: ParsedLink[] = await resolveParsedLinks(links, {
+      beforeRequest: control ? () => control.wait() : undefined,
       cookieString: merged.cookieString,
       maxRedirects: 5,
       timeoutMs: 4500,
@@ -766,6 +824,7 @@ export class BatchJobStore {
     let accumulatedPages = 0;
 
     for (let idx = 0; idx < resolvedLinks.length; idx += 1) {
+      await control?.wait();
       const link = resolvedLinks[idx];
       const priorTotal = worksMap.size;
       let priorVideos = 0;
@@ -814,21 +873,36 @@ export class BatchJobStore {
       };
 
       const result = await discoverWorksForLink(link, merged, {
+        control,
         onProgress: onProgress ? handleLinkProgress : undefined,
+        onDatePause: onDatePause ? async (partial, notes) => {
+          const works = mergePreview(worksMap, partial);
+          const previewWarnings = [...warnings, ...notes];
+          await onDatePause({
+            discoveryId: this.cacheDiscoveredWorks(works, previewWarnings),
+            links: resolvedLinks,
+            works,
+            profiles: [...profiles],
+            warnings: previewWarnings,
+            requiresCookie,
+          });
+        } : undefined,
       });
+      await control?.wait();
       accumulatedPages += linkPages;
       if (result.profile) profiles.push(result.profile);
       if (result.requiresCookie) requiresCookie = true;
       warnings.push(...result.warnings);
       for (const w of result.works) {
-        if (!worksMap.has(w.awemeId)) {
+        const previous = worksMap.get(w.awemeId);
+        if (!previous || (previous.actionDateUncertain && !w.actionDateUncertain)) {
           worksMap.set(w.awemeId, w);
         }
       }
     }
 
     const works = Array.from(worksMap.values());
-    const discoveryId = this.cacheDiscoveredWorks(works);
+    const discoveryId = this.cacheDiscoveredWorks(works, warnings);
 
     return {
       discoveryId,
@@ -882,8 +956,10 @@ export class BatchJobStore {
     const sourceUrls: string[] = Array.isArray(input.urls) ? input.urls : [];
 
     if (typeof input.discoveryId === 'string' && input.discoveryId.trim()) {
-      const cached = this.discoveryCache.get(input.discoveryId.trim());
+      const entry = this.discoveryCache.get(input.discoveryId.trim());
+      const cached = entry?.works;
       if (cached && cached.length > 0) {
+        if (sourceUrls.length && entry) warnings.push(...entry.warnings);
         if (
           Array.isArray(input.selectedAwemeIds) &&
           input.selectedAwemeIds.length > 0
@@ -891,7 +967,7 @@ export class BatchJobStore {
           const idSet = new Set(input.selectedAwemeIds);
           discoveredWorks = cached.filter((w) => idSet.has(w.awemeId));
         } else {
-          discoveredWorks = cached;
+          discoveredWorks = cached.filter((w) => !w.actionDateUncertain);
         }
       } else if (Array.isArray(input.works) && input.works.length > 0) {
         discoveredWorks = input.works;
@@ -902,7 +978,7 @@ export class BatchJobStore {
       discoveredWorks = input.works;
     } else if (sourceUrls.length > 0) {
       const discovery = await this.discoverFromText(sourceUrls.join('\n'), merged);
-      discoveredWorks = discovery.works;
+      discoveredWorks = discovery.works.filter((w) => !w.actionDateUncertain);
       warnings.push(...discovery.warnings);
     }
 

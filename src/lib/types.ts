@@ -1,3 +1,6 @@
+export type DiscoveryStatus = 'running' | 'paused' | 'done' | 'error' | 'cancelled';
+export type DiscoveryAction = 'pause' | 'resume' | 'cancel';
+
 export type DouyinUrlType =
   | 'video'
   | 'user'
@@ -46,6 +49,9 @@ export interface DiscoveredWork {
   authorId: string;
   publishDate: string;
   publishTs: number;
+  actionDate?: string;
+  actionDateUncertain?: boolean;
+  filteredByPublishDate?: boolean;
   videoUrl?: string;
   videoUri?: string;
   isNeedSetCookie?: boolean;
