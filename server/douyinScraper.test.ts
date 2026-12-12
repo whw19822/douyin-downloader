@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import {
   buildChromeLaunchArgs,
   buildNextCursorApiUrl,
@@ -770,7 +771,7 @@ test('discoverWorksForLink discovers all mixes on user homepage in mix mode and 
 test('discoverWorksForLink falls back to in-page XHR cursor continuation when DOM scroll stalls with has_more=1', async () => {
   const listeners: Array<(method: string, params: Record<string, unknown>) => void> = [];
   const bodies = new Map<string, string>();
-  const xhrUrlsCalled: string[] = [];
+  const requests: Array<{ method: string; url: URL; body: string | null }> = [];
 
   const emitResponse = (reqId: string, url: string, payload: unknown) => {
     bodies.set(reqId, JSON.stringify(payload));
@@ -812,14 +813,26 @@ test('discoverWorksForLink falls back to in-page XHR cursor continuation when DO
       }
       if (method === 'Runtime.evaluate') {
         const expr = String(params.expression || '');
-        if (expr.includes('new XMLHttpRequest()')) {
-          const match = expr.match(/xhr\.open\('GET', "([^"]+)"/);
-          const path = match?.[1] || '';
-          xhrUrlsCalled.push(path);
-          if (path.includes('cursor=10')) {
-            return {
-              result: {
-                value: JSON.stringify({
+        if (expr.includes('XMLHttpRequest')) {
+          // Run the generated browser expression against a fake XHR so changes
+          // to its JavaScript syntax do not change what this test observes.
+          class FakeXHR {
+            method = '';
+            path = '';
+            status = 200;
+            responseText = '';
+            onload?: () => void;
+
+            open(method: string, path: string) {
+              this.method = method;
+              this.path = path;
+            }
+
+            send(body: string | null = null) {
+              const url = new URL(this.path, 'https://www.douyin.com');
+              requests.push({ method: this.method, url, body });
+              if (url.searchParams.get('cursor') === '10') {
+                this.responseText = JSON.stringify({
                   status_code: 0,
                   has_more: 0,
                   cursor: 20,
@@ -830,10 +843,13 @@ test('discoverWorksForLink falls back to in-page XHR cursor continuation when DO
                       mix_info: { mix_id: '7300222', author: { sec_uid: 'MS4wLjABAAAA_target' } },
                     }),
                   ],
-                }),
-              },
-            };
+                });
+              }
+              this.onload?.();
+            }
           }
+          const value = await runInNewContext(expr, { XMLHttpRequest: FakeXHR });
+          return { result: { value } };
         }
         return {};
       }
@@ -865,9 +881,14 @@ test('discoverWorksForLink falls back to in-page XHR cursor continuation when DO
       },
     );
 
-    assert.equal(xhrUrlsCalled.length, 1);
-    assert.ok(xhrUrlsCalled[0].includes('cursor=10'));
-    assert.equal(xhrUrlsCalled[0].includes('a_bogus'), false);
+    assert.equal(requests.length, 1);
+    const [{ method, url, body }] = requests;
+    assert.equal(method, 'GET');
+    assert.equal(body, null);
+    assert.equal(url.pathname, '/aweme/v1/web/mix/aweme/');
+    assert.equal(url.searchParams.get('mix_id'), '7300222');
+    assert.equal(url.searchParams.get('cursor'), '10');
+    assert.equal(url.searchParams.has('a_bogus'), false);
     assert.deepEqual(
       res.works.map((w) => w.awemeId),
       ['7800001', '7800002'],
