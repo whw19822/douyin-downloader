@@ -31,3 +31,12 @@ test('renderNamingTemplate fills date, author, title, and id cleanly', () => {
   });
   assert.equal(name, '2026-10-15_山野影像_秋日街拍：4K 实拍_73948123456');
 });
+
+test('long matching titles preserve the unique work ID in the default template', () => {
+  const render = (id: string) => renderNamingTemplate('{date}_{title}_{id}', {
+    date: '2026-12-12', title: '同标题'.repeat(40), author: '测试', type: 'video', id,
+  });
+  assert.notEqual(render('1234'), render('1235'));
+  assert.ok(render('1234').endsWith('_1234'));
+  assert.ok(render('1234').length <= 80);
+});

@@ -55,3 +55,8 @@ config/cookies.json
 .vscode/
 .omc/
 .gstack/
+
+dist-server/
+.env
+.env.*
+!.env.example

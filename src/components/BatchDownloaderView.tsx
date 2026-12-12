@@ -1,3 +1,5 @@
+import { CookieField } from './CookieField';
+import { EmptyPreview } from './EmptyPreview';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -12,7 +14,9 @@ import {
   HardDrive,
   Heart,
   Image as ImageIcon,
-  KeyRound,
+  SlidersHorizontal,
+  ClipboardPaste,
+  ChevronDown,
   Link2,
   Loader2,
   RefreshCw,
@@ -86,6 +90,7 @@ export function BatchDownloaderView({
   submitting,
   onNotify,
 }: BatchDownloaderViewProps) {
+  const [previewQuery, setPreviewQuery] = useState('');
   const [resolvedLinks, setResolvedLinks] = useState<ParsedLink[] | null>(null);
   const [resolving, setResolving] = useState(false);
   const [discovering, setDiscovering] = useState(false);
@@ -116,7 +121,7 @@ export function BatchDownloaderView({
   );
 
   const desktop = useMemo(() => getDesktopBridge(), []);
-  const cookieInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const cookieInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshGdriveStatus = async () => {
     setLoadingGdrive(true);
@@ -203,6 +208,31 @@ export function BatchDownloaderView({
     [discoveredWorks, selectedIds],
   );
 
+  const previewWorks = useMemo(() => {
+    const q = previewQuery.trim().toLowerCase();
+    return q ? discoveredWorks.filter((w) =>
+      [w.title, w.author, w.awemeId].some((field) => field.toLowerCase().includes(q))) : discoveredWorks;
+  }, [discoveredWorks, previewQuery]);
+
+  // Invalidate stale results on edits, archive refills and changes to discovery filters.
+  const revision = useRef(0);
+  const discoveryKey = JSON.stringify([rawInput, settings.modes, settings.startDate,
+    settings.endDate, settings.maxItemsPerMode, settings.videoQuality, settings.downloadPinned, settings.cookieString]);
+  useEffect(() => {
+    revision.current++;
+    setDiscovering(false);
+    setResolving(false);
+    setResolvedLinks(null);
+    setDiscoveryId(null);
+    setDiscoveryProgress(null);
+    setDiscoveredWorks([]);
+    setSelectedIds(new Set());
+    setProfiles([]);
+    setDiscoveryWarnings([]);
+    setNeedsCookieHint(false);
+    setPreviewQuery('');
+  }, [discoveryKey]);
+
   const handleInputChange = (val: string) => {
     setResolvedLinks(null);
     onChangeRawInput(val);
@@ -213,17 +243,19 @@ export function BatchDownloaderView({
       onNotify('请先粘贴至少一条抖音链接或分享口令');
       return;
     }
+    const request = revision.current;
     setResolving(true);
     try {
       const res = await inspectLinksApi(rawInput, true);
+      if (request !== revision.current) return;
       setResolvedLinks(res.links);
       onNotify(
         `短链识别完成：共 ${res.links.length} 条链接（可用 ${res.supportedCount} 条）`,
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '短链解析失败');
+      if (request === revision.current) onNotify(err instanceof Error ? err.message : '短链解析失败');
     } finally {
-      setResolving(false);
+      if (request === revision.current) setResolving(false);
     }
   };
 
@@ -232,28 +264,31 @@ export function BatchDownloaderView({
       onNotify('请先粘贴有效的抖音主页、视频、图文或合集链接');
       return;
     }
+    const request = revision.current;
+    const current = () => mountedRef.current && request === revision.current;
+    setPreviewQuery('');
     setDiscovering(true);
     setDiscoveryProgress(null);
     setDiscoveryWarnings([]);
     setNeedsCookieHint(false);
     try {
       const initial = await startDiscoveryApi(rawInput, settings);
-      if (!mountedRef.current) return;
+      if (!current()) return;
       setDiscoveryProgress(initial);
 
       let latest = initial;
-      while (latest.status === 'running' && mountedRef.current) {
+      while (latest.status === 'running' && current()) {
         await new Promise((r) => setTimeout(r, 400));
-        if (!mountedRef.current) return;
+        if (!current()) return;
         latest = await getDiscoverySessionApi(initial.sessionId);
-        if (!mountedRef.current) return;
+        if (!current()) return;
         setDiscoveryProgress(latest);
       }
 
-      if (!mountedRef.current) return;
+      if (!current()) return;
 
       if (latest.status === 'error') {
-        throw new Error(latest.error || '真实作品列表解析失败');
+        throw new Error(latest.error || '作品列表解析失败');
       }
 
       const res = latest.result;
@@ -274,7 +309,7 @@ export function BatchDownloaderView({
       const galleries = res.works.filter((w) => w.type === 'gallery').length;
       if (res.works.length > 0) {
         onNotify(
-          `真实解析完成：共获取到 ${res.works.length} 个作品（${videos} 个视频 · ${galleries} 个图文）`,
+          `解析完成：共获取到 ${res.works.length} 个作品（${videos} 个视频 · ${galleries} 个图文）`,
         );
       } else if (res.warnings.length > 0) {
         onNotify(res.warnings[0]);
@@ -282,11 +317,11 @@ export function BatchDownloaderView({
         onNotify('未解析到可下载作品，请检查链接或 Cookie 状态');
       }
     } catch (err) {
-      if (mountedRef.current) {
-        onNotify(err instanceof Error ? err.message : '真实作品列表解析失败');
+      if (current()) {
+        onNotify(err instanceof Error ? err.message : '作品列表解析失败');
       }
     } finally {
-      if (mountedRef.current) {
+      if (current()) {
         setDiscovering(false);
       }
     }
@@ -344,7 +379,7 @@ export function BatchDownloaderView({
     a.download = 'config.yml';
     a.click();
     URL.revokeObjectURL(url);
-    onNotify('已导出兼容 douyin-downloader 的 config.yml');
+    onNotify('已导出 config.yml，不含 Cookie 和代理地址');
   };
 
   const handleCopyCli = async () => {
@@ -395,31 +430,42 @@ export function BatchDownloaderView({
     });
   };
 
+  const dateError = Boolean(settings.startDate && settings.endDate && settings.startDate > settings.endDate);
+  const noArtifacts = ![settings.includeVideo, settings.includeCover, settings.includeMusic,
+    settings.includeAvatar, settings.includeJson].some(Boolean);
+  const busy = submitting || discovering || resolving;
   const videoCount = discoveredWorks.filter((w) => w.type === 'video').length;
   const galleryCount = discoveredWorks.filter((w) => w.type === 'gallery').length;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-1">
-        <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          批量链接解析与真实媒体下载
-        </h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400">
-          免内测码直接解锁无限条数批量下载。粘贴抖音链接后点击「深度解析全部作品」核对视频与图文清单，再一键下载无水印 MP4 / 原图到本地或打包 ZIP。
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight">新建下载任务</h1>
+        <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
+          支持视频、图文、主页、合集和音乐链接，可混合粘贴分享文案。
         </p>
       </div>
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 space-y-6">
-          <section className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+      <div className="studio-grid grid gap-5 items-start">
+        <div className="min-w-0 space-y-5">
+          <section className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <label
                 htmlFor="batch-links-textarea"
-                className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+                className="flex items-center gap-2 font-semibold"
               >
-                粘贴抖音链接或分享口令（支持多行混合粘贴）
+                <Link2 className="text-rose-600 dark:text-rose-400" size={18} aria-hidden="true" /> 作品链接
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                  onClick={async () => {
+                    try {
+                      const value = await navigator.clipboard.readText();
+                      if (value.trim()) handleInputChange([rawInput, value].filter(Boolean).join('\n'));
+                      else onNotify('剪贴板为空');
+                    } catch { onNotify('无法读取剪贴板，请直接粘贴到输入框'); }
+                  }}>
+                  <ClipboardPaste size={14} aria-hidden="true" /> 粘贴
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -427,7 +473,7 @@ export function BatchDownloaderView({
                     onChangeSettings({ ...settings, modes: ['like'] });
                     if (!settings.cookieString.trim()) {
                       cookieInputRef.current?.focus();
-                      onNotify('已填入「我的喜欢」并切至点赞列表，请先在右侧粘贴登录态 Cookie');
+                      onNotify('已填入「我的喜欢」并切至点赞列表，请先在下载设置中粘贴登录态 Cookie');
                     } else {
                       onNotify('已填入「我的喜欢」并切至点赞列表模式，点击下方按钮即可解析');
                     }
@@ -440,7 +486,7 @@ export function BatchDownloaderView({
                 <button
                   type="button"
                   onClick={handleResolveShortLinks}
-                  disabled={resolving || !rawInput.trim()}
+                  disabled={busy || !rawInput.trim()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >
                   {resolving ? (
@@ -453,16 +499,7 @@ export function BatchDownloaderView({
                 {rawInput && (
                   <button
                     type="button"
-                    onClick={() => {
-                      handleInputChange('');
-                      setDiscoveryId(null);
-                      setDiscoveryProgress(null);
-                      setDiscoveredWorks([]);
-                      setPreviewLimit(100);
-                      setProfiles([]);
-                      setDiscoveryWarnings([]);
-                      setNeedsCookieHint(false);
-                    }}
+                    onClick={() => handleInputChange('')}
                     className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 transition-colors whitespace-nowrap shrink-0"
                   >
                     清空
@@ -476,8 +513,14 @@ export function BatchDownloaderView({
               rows={5}
               value={rawInput}
               onChange={(e) => handleInputChange(e.target.value)}
-              placeholder={`每行一条链接，或直接粘贴整段抖音 App 分享文案：\nhttps://www.douyin.com/user/MS4wLjABAAAA...\nhttps://v.douyin.com/iRNBhojb/\nhttps://www.douyin.com/video/7400000000000000001\nhttps://www.douyin.com/note/7400000000000000002`}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#0B0F17] px-3.5 py-3 text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 resize-y"
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !busy && !dateError && supportedLinks.length) {
+                  event.preventDefault();
+                  void handleDeepDiscover();
+                }
+              }}
+              placeholder={'粘贴抖音链接或分享文案，多个链接可换行输入\n\n例如 https://v.douyin.com/…'}
+              className="block w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#0B0F17] p-4 text-sm leading-6 placeholder:text-slate-500 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 resize-y"
             />
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -497,25 +540,28 @@ export function BatchDownloaderView({
                 )}
               </div>
 
-              <button
-                type="button"
-                disabled={discovering || supportedLinks.length === 0}
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                {clientParsed.duplicatesRemoved ? `已去重 ${clientParsed.duplicatesRemoved} 条` : '⌘ / Ctrl + Enter 解析'}
+              </span>
+            </div>
+            {(dateError || noArtifacts) && (
+              <p role="alert" className="text-rose-700 dark:text-rose-300 text-sm">
+                {dateError ? '起始日期不能晚于截止日期' : '请至少选择一项下载内容'}
+              </p>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              <button type="button" disabled={busy || dateError || !supportedLinks.length}
                 onClick={handleDeepDiscover}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
-              >
-                {discovering ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                {discovering
-                  ? discoveryProgress && discoveryProgress.discoveredCount > 0
-                    ? discoveryProgress.expectedTotal &&
-                      discoveryProgress.expectedTotal > 0
-                      ? `正在拉取（${discoveryProgress.discoveredCount} / ${discoveryProgress.expectedTotal} 条）...`
-                      : `正在拉取（已获取 ${discoveryProgress.discoveredCount} 条）...`
-                    : '正在分页拉取真实作品...'
-                  : '深度解析全部作品（视频 + 图文）'}
+                className="inline-flex justify-center items-center gap-2 h-11 text-sm font-semibold border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl disabled:opacity-60">
+                {discovering ? <Loader2 size={17} className="animate-spin" /> : <Search size={17} />}
+                {discovering ? '解析中…' : '解析预览'}
+              </button>
+              <button type="button" disabled={busy || dateError || noArtifacts ||
+                (discoveredWorks.length ? !selectedWorks.length : !supportedLinks.length)}
+                onClick={handleStartDownload}
+                className="inline-flex justify-center items-center gap-2 h-11 text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700 rounded-xl disabled:bg-rose-700/75 dark:disabled:bg-rose-800">
+                {submitting ? <Loader2 size={17} className="animate-spin" /> : <Download size={17} />}
+                {submitting ? '提交中…' : discoveredWorks.length ? `下载已选 (${selectedWorks.length})` : '直接下载'}
               </button>
             </div>
 
@@ -571,7 +617,7 @@ export function BatchDownloaderView({
             )}
 
             {displayedLinks.length > 0 && (
-              <div className="border-t border-slate-200 dark:border-slate-800 pt-3 overflow-x-auto">
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-3 overflow-auto max-h-52">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
@@ -626,12 +672,15 @@ export function BatchDownloaderView({
             )}
           </section>
 
+          {!profiles.length && !discoveryWarnings.length && !discoveredWorks.length && (
+            <EmptyPreview discovering={discovering} />
+          )}
           {(profiles.length > 0 || discoveryWarnings.length > 0 || discoveredWorks.length > 0) && (
             <section className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    真实解析作品列表
+                    作品预览 · 已选 {selectedWorks.length} / {discoveredWorks.length}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                     {profiles.length > 0
@@ -641,7 +690,7 @@ export function BatchDownloaderView({
                               `博主「${p.nickname}」（主页共 ${p.awemeCount} 作品 / ${p.favoritingCount} 喜欢）`,
                           )
                           .join(' · ')
-                      : '已从抖音真实接口解析出以下可下载作品'}
+                      : '选择需要下载的作品'}
                   </p>
                 </div>
 
@@ -679,6 +728,19 @@ export function BatchDownloaderView({
                 )}
               </div>
 
+              {discoveredWorks.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input type="search" placeholder="搜索标题、作者或作品 ID" aria-label="搜索解析结果"
+                    className="flex-1 min-w-0 border rounded-lg border-slate-200 dark:border-slate-700 px-3 py-2"
+                    value={previewQuery} onChange={(e) => { setPreviewQuery(e.target.value); setPreviewLimit(100); }} />
+                  {previewQuery && (
+                    <button type="button" className="text-rose-700 dark:text-rose-300" disabled={!previewWorks.length}
+                      onClick={() => setSelectedIds(new Set(previewWorks.map((w) => w.awemeId)))}>
+                      仅选匹配项 ({previewWorks.length})
+                    </button>
+                  )}
+                </div>
+              )}
               {discoveryWarnings.length > 0 && (
                 <div className="rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 space-y-2">
                   {discoveryWarnings.map((warn, i) => (
@@ -693,7 +755,7 @@ export function BatchDownloaderView({
                       onClick={() => cookieInputRef.current?.focus()}
                       className="ml-6 text-xs font-semibold text-rose-700 dark:text-rose-400 underline underline-offset-4"
                     >
-                      立即填写右侧抖音 Cookie →
+                      立即填写抖音 Cookie →
                     </button>
                   )}
                 </div>
@@ -713,7 +775,7 @@ export function BatchDownloaderView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
-                      {discoveredWorks.slice(0, previewLimit).map((work) => {
+                      {previewWorks.slice(0, previewLimit).map((work) => {
                         const checked = selectedIds.has(work.awemeId);
                         return (
                           <tr
@@ -780,10 +842,10 @@ export function BatchDownloaderView({
                       })}
                     </tbody>
                   </table>
-                  {discoveredWorks.length > previewLimit && (
+                  {previewWorks.length > previewLimit && (
                     <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50/90 dark:bg-[#0D121D] border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
                       <span className="tabular-nums">
-                        当前预览前 {previewLimit} / {discoveredWorks.length} 条（全选与下载作用于全部已勾选的 {selectedWorks.length} 条）
+                        当前预览前 {previewLimit} / {previewWorks.length} 条（全选与下载作用于全部已勾选的 {selectedWorks.length} 条）
                       </span>
                       <div className="flex items-center gap-2">
                         <button
@@ -809,45 +871,18 @@ export function BatchDownloaderView({
           )}
         </div>
 
-        <section className="xl:col-span-5 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              抓取参数与抖音 Cookie
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              单条视频/图文可免登录直接解析；抓取博主主页全部作品与合集请先填入浏览器 Cookie。
-            </p>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="inline-cookie-textarea"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200"
-              >
-                <KeyRound className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" aria-hidden="true" />
-                抖音 Cookie（抓取博主完整主页必填）
-              </label>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                {settings.cookieString.trim() ? '已配置' : hasUserOrCollectionLink ? '建议填写' : '可选'}
-              </span>
-            </div>
-            <textarea
-              ref={cookieInputRef}
-              id="inline-cookie-textarea"
-              rows={2}
-              value={settings.cookieString}
-              onChange={(e) =>
-                onChangeSettings({ ...settings, cookieString: e.target.value })
-              }
-              placeholder="登录 douyin.com 后按 F12 → Network → 复制任意请求头中的 Cookie 粘贴到此处"
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-rose-500 focus:outline-none"
-            />
-          </div>
+        <section className="min-w-0 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+          <h2 className="flex items-center gap-2 font-semibold">
+            <SlidersHorizontal size={18} className="text-rose-600 dark:text-rose-400" aria-hidden="true" />
+            下载设置
+          </h2>
+          <CookieField id="inline-cookie-textarea" inputRef={cookieInputRef} value={settings.cookieString}
+            onChange={(cookieString) => onChangeSettings({ ...settings, cookieString })}
+            recommended={hasUserOrCollectionLink} />
 
           <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-4">
             <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              主页抓取模式（可多选）
+              主页内容 · 可多选
             </span>
             <div className="flex flex-wrap gap-1.5">
               {MODE_OPTIONS.map((mode) => {
@@ -903,7 +938,7 @@ export function BatchDownloaderView({
                 htmlFor="max-items-input"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                单模式上限（0 = 全部）
+                数量上限（0 为全部）
               </label>
               <input
                 id="max-items-input"
@@ -922,188 +957,39 @@ export function BatchDownloaderView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="start-date-input"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                起始发布日期（可选）
-              </label>
-              <input
-                id="start-date-input"
-                type="date"
-                value={settings.startDate}
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, startDate: e.target.value })
-                }
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="end-date-input"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                截止发布日期（含当天）
-              </label>
-              <input
-                id="end-date-input"
-                type="date"
-                value={settings.endDate}
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, endDate: e.target.value })
-                }
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="max-video-size-input"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                跳过超大视频阈值（MB，0 = 不限制）
-              </label>
-              <input
-                id="max-video-size-input"
-                type="number"
-                min={0}
-                max={10240}
-                step={10}
-                value={settings.maxVideoSizeMb}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    maxVideoSizeMb: Math.max(0, Number(e.target.value) || 0),
-                  })
-                }
-                placeholder="0 = 不限制，例如 100"
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <label
-                  htmlFor="concurrency-range"
-                  className="font-medium text-slate-700 dark:text-slate-300"
-                >
-                  并发下载线程数
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
+            <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              下载内容
+            </span>
+            <div className="grid grid-cols-2 gap-2 text-xs text-slate-700 dark:text-slate-300">
+              {(
+                [
+                  ['includeVideo', '视频 / 图集原图'],
+                  ['includeCover', '高清封面'],
+                  ['includeMusic', '背景音乐'],
+                  ['includeAvatar', '作者头像'],
+                  ['includeJson', '元数据 JSON'],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="flex items-center gap-2 cursor-pointer py-1">
+                  <input
+                    type="checkbox"
+                    checked={settings[key]}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, [key]: e.target.checked })
+                    }
+                    className="w-3.5 h-3.5 rounded accent-rose-600"
+                  />
+                  <span>{label}</span>
                 </label>
-                <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                  {settings.concurrency} 线程
-                </span>
-              </div>
-              <input
-                id="concurrency-range"
-                type="range"
-                min={1}
-                max={12}
-                value={settings.concurrency}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    concurrency: Number(e.target.value),
-                  })
-                }
-                className="w-full accent-rose-600 cursor-pointer mt-2"
-              />
-            </div>
-          </div>
-          {settings.maxVideoSizeMb > 0 && (
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 -mt-2">
-              超过 {settings.maxVideoSizeMb} MB 的视频将自动跳过，稍后可在「任务队列 → 超大跳过」中按需单独点击下载。
-            </p>
-          )}
-
-          <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2.5">
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span className="text-xs text-slate-700 dark:text-slate-300">
-                启用增量下载（自动跳过本地已完整下载的作品，文件缺失时重下）
-              </span>
-              <input
-                type="checkbox"
-                checked={settings.incremental && settings.redownloadMissingFiles}
-                onChange={(e) =>
-                  onChangeSettings(
-                    e.target.checked
-                      ? { ...settings, incremental: true, redownloadMissingFiles: true }
-                      : { ...settings, incremental: false },
-                  )
-                }
-                className="w-4 h-4 rounded accent-rose-600 shrink-0"
-              />
-            </label>
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span className="text-xs text-slate-700 dark:text-slate-300">
-                启用增量下载（自动跳过已存档案，即使文件缺失）
-              </span>
-              <input
-                type="checkbox"
-                checked={settings.incremental && !settings.redownloadMissingFiles}
-                onChange={(e) =>
-                  onChangeSettings(
-                    e.target.checked
-                      ? { ...settings, incremental: true, redownloadMissingFiles: false }
-                      : { ...settings, incremental: false },
-                  )
-                }
-                className="w-4 h-4 rounded accent-rose-600 shrink-0"
-              />
-            </label>
-            <div className="pt-1 border-t border-slate-100 dark:border-slate-800/70 space-y-2">
-              <label className="flex items-center justify-between gap-3 cursor-pointer">
-                <span className="text-xs text-slate-700 dark:text-slate-300">
-                  每个作品单独建文件夹（关闭则所有作品文件平铺在对应大文件夹内）
-                </span>
-                <input
-                  type="checkbox"
-                  checked={settings.folderStyle}
-                  onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
-                      folderStyle: e.target.checked,
-                    })
-                  }
-                  className="w-4 h-4 rounded accent-rose-600 shrink-0"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-3 cursor-pointer">
-                <span className="text-xs text-slate-700 dark:text-slate-300">
-                  喜欢列表统一存入「我的喜欢」文件夹（不按作者分目录）
-                </span>
-                <input
-                  type="checkbox"
-                  checked={settings.flattenLikesToSingleFolder}
-                  onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
-                      flattenLikesToSingleFolder: e.target.checked,
-                    })
-                  }
-                  className="w-4 h-4 rounded accent-rose-600 shrink-0"
-                />
-              </label>
-              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                {settings.modes.includes('like') && settings.flattenLikesToSingleFolder
-                  ? settings.folderStyle
-                    ? '喜欢列表落盘：我的喜欢 / 作品独立子文件夹 / 视频与附件'
-                    : '喜欢列表落盘：我的喜欢 / 全部喜欢作品直接平铺（不分作者目录）'
-                  : settings.folderStyle
-                    ? '当前落盘结构：作者文件夹 / 作品独立子文件夹 / 视频与附件'
-                    : '当前落盘结构：作者文件夹 / 该博主全部作品文件直接平铺'}
-              </p>
+              ))}
             </div>
           </div>
 
           <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                存储目标（配合 Google Drive 桌面版流式上传，免 API 认证）
+                保存位置
               </span>
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -1135,10 +1021,22 @@ export function BatchDownloaderView({
                 }`}
               >
                 <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                Google Drive 桌面版
+                Google Drive
               </button>
             </div>
 
+            {settings.storageTarget === 'local' && (
+              <div className="flex items-center gap-2">
+                <input className="flex-1 min-w-0 h-9 rounded-lg px-3 border border-slate-200 dark:border-slate-700 text-xs"
+                  value={settings.downloadPath} aria-label="下载目录" placeholder="./Downloaded/"
+                  onChange={(e) => onChangeSettings({ ...settings, downloadPath: e.target.value })} />
+                {desktop && <button type="button" className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="选择目录"
+                  onClick={async () => {
+                    const downloadPath = await desktop.selectDownloadDirectory(settings.downloadPath);
+                    if (downloadPath) onChangeSettings({ ...settings, downloadPath });
+                  }}><FolderOpen size={16} /></button>}
+              </div>
+            )}
             {settings.storageTarget === 'gdrive_desktop' && (
               <div className="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#0B0F17] p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -1372,62 +1270,173 @@ export function BatchDownloaderView({
             )}
           </div>
 
-          <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
-            <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              实际落盘产物
-            </span>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs text-slate-700 dark:text-slate-300">
-              {(
-                [
-                  ['includeVideo', '视频 / 图集原图'],
-                  ['includeCover', '高清封面'],
-                  ['includeMusic', '背景音乐'],
-                  ['includeAvatar', '作者头像'],
-                  ['includeJson', '元数据 JSON'],
-                ] as const
-              ).map(([key, label]) => (
-                <label key={key} className="flex items-center gap-2 cursor-pointer py-1">
-                  <input
-                    type="checkbox"
-                    checked={settings[key]}
-                    onChange={(e) =>
-                      onChangeSettings({ ...settings, [key]: e.target.checked })
-                    }
-                    className="w-3.5 h-3.5 rounded accent-rose-600"
-                  />
-                  <span>{label}</span>
-                </label>
-              ))}
+          <details className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-4">
+            <summary className="flex items-center gap-2 text-sm font-medium">日期、体积与并发
+              <span className="ml-auto text-xs text-slate-500 dark:text-slate-400">{settings.concurrency} 路并发</span>
+              <ChevronDown size={16} />
+            </summary>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="start-date-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                起始发布日期（可选）
+              </label>
+              <input
+                id="start-date-input"
+                type="date"
+                value={settings.startDate}
+                onChange={(e) =>
+                  onChangeSettings({ ...settings, startDate: e.target.value })
+                }
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="end-date-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                截止发布日期（含当天）
+              </label>
+              <input
+                id="end-date-input"
+                type="date"
+                value={settings.endDate}
+                onChange={(e) =>
+                  onChangeSettings({ ...settings, endDate: e.target.value })
+                }
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
+              />
             </div>
           </div>
 
-          <div className="pt-2 space-y-2.5">
-            <button
-              type="button"
-              disabled={
-                submitting ||
-                discovering ||
-                (discoveredWorks.length > 0
-                  ? selectedWorks.length === 0
-                  : supportedLinks.length === 0)
-              }
-              onClick={handleStartDownload}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-500 dark:disabled:text-slate-400 transition-colors whitespace-nowrap"
-            >
-              {submitting ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Download className="w-4 h-4" aria-hidden="true" />
-              )}
-              <span>
-                {discoveredWorks.length > 0
-                  ? `开始真实下载已选作品（${selectedWorks.length} 个）`
-                  : supportedLinks.length > 0
-                    ? `直接解析并批量下载（${supportedLinks.length} 条链接）`
-                    : '请先输入抖音链接'}
-              </span>
-            </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="max-video-size-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                视频上限（MB，0 不限）
+              </label>
+              <input
+                id="max-video-size-input"
+                type="number"
+                min={0}
+                max={10240}
+                step={10}
+                value={settings.maxVideoSizeMb}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settings,
+                    maxVideoSizeMb: Math.max(0, Number(e.target.value) || 0),
+                  })
+                }
+                placeholder="0 = 不限制，例如 100"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-rose-500 focus:outline-none"
+              />
+            </div>
 
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label
+                  htmlFor="concurrency-range"
+                  className="font-medium text-slate-700 dark:text-slate-300"
+                >
+                  并发下载线程数
+                </label>
+                <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                  {settings.concurrency} 线程
+                </span>
+              </div>
+              <input
+                id="concurrency-range"
+                type="range"
+                min={1}
+                max={12}
+                value={settings.concurrency}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settings,
+                    concurrency: Number(e.target.value),
+                  })
+                }
+                className="w-full accent-rose-600 cursor-pointer mt-2"
+              />
+            </div>
+          </div>
+          {settings.maxVideoSizeMb > 0 && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 -mt-2">
+              超过 {settings.maxVideoSizeMb} MB 的视频将自动跳过，稍后可在「任务队列 → 超大跳过」中按需单独点击下载。
+            </p>
+          )}
+
+          </details>
+          <details className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-4">
+            <summary className="flex items-center gap-2 text-sm font-medium">去重与目录
+              <span className="ml-auto text-xs text-slate-500 dark:text-slate-400">
+                {!settings.incremental ? '全部重下' : settings.redownloadMissingFiles ? '缺失补下' : '按档案跳过'}
+              </span>
+              <ChevronDown size={16} />
+            </summary>
+            <div className="space-y-3">
+              <select aria-label="增量下载策略" className="w-full border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
+                value={!settings.incremental ? 'all' : settings.redownloadMissingFiles ? 'missing' : 'archive'}
+                onChange={(e) => onChangeSettings({ ...settings, incremental: e.target.value !== 'all',
+                  redownloadMissingFiles: e.target.value === 'missing' })}>
+                <option value="missing">文件完整时跳过，缺失时补下</option>
+                <option value="archive">跳过档案中已有的作品</option>
+                <option value="all">重新下载全部作品</option>
+              </select>
+            <div className="pt-1 border-t border-slate-100 dark:border-slate-800/70 space-y-2">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span className="text-xs text-slate-700 dark:text-slate-300">
+                  每个作品单独建文件夹
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.folderStyle}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      folderStyle: e.target.checked,
+                    })
+                  }
+                  className="w-4 h-4 rounded accent-rose-600 shrink-0"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span className="text-xs text-slate-700 dark:text-slate-300">
+                  喜欢列表统一存入「我的喜欢」文件夹（不按作者分目录）
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.flattenLikesToSingleFolder}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      flattenLikesToSingleFolder: e.target.checked,
+                    })
+                  }
+                  className="w-4 h-4 rounded accent-rose-600 shrink-0"
+                />
+              </label>
+              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                {settings.modes.includes('like') && settings.flattenLikesToSingleFolder
+                  ? settings.folderStyle
+                    ? '喜欢列表落盘：我的喜欢 / 作品独立子文件夹 / 视频与附件'
+                    : '喜欢列表落盘：我的喜欢 / 全部喜欢作品直接平铺（不分作者目录）'
+                  : settings.folderStyle
+                    ? '当前落盘结构：作者文件夹 / 作品独立子文件夹 / 视频与附件'
+                    : '当前落盘结构：作者文件夹 / 该博主全部作品文件直接平铺'}
+              </p>
+            </div>
+          </div>
+
+          </details>
+          <div className="pt-1">
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"

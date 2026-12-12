@@ -8,6 +8,8 @@ import {
   FileCode2,
   RotateCcw,
   Search,
+  Pause,
+  Play,
   Square,
   Trash2,
   X,
@@ -18,6 +20,7 @@ import type { BatchJob, JobItemStatus, JobStatus } from '../lib/types';
 interface TaskQueueViewProps {
   jobs: BatchJob[];
   loading: boolean;
+  onSetPaused: (jobId: string, paused: boolean) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onCancelJobItem: (jobId: string, itemId: string) => Promise<void>;
   onDownloadJobItem: (jobId: string, itemId: string) => Promise<void>;
@@ -27,10 +30,11 @@ interface TaskQueueViewProps {
   onNotify: (msg: string) => void;
 }
 
-type FilterStatus = 'all' | 'active' | 'success' | 'attention';
+type FilterStatus = 'paused' | 'all' | 'active' | 'success' | 'attention';
 type JobItemFilter = 'all' | 'running' | 'oversized' | 'attention';
 
 const JOB_STATUS_META: Record<JobStatus, { label: string; color: string }> = {
+  paused: { label: '已暂停', color: 'text-amber-700 dark:text-amber-400' },
   pending: { label: '排队中', color: 'text-slate-600 dark:text-slate-400' },
   running: { label: '并发下载中', color: 'text-rose-600 dark:text-rose-400' },
   success: { label: '全部完成', color: 'text-emerald-700 dark:text-emerald-400' },
@@ -51,6 +55,7 @@ const ITEM_STATUS_META: Record<JobItemStatus, { label: string; color: string }> 
 export function TaskQueueView({
   jobs,
   loading,
+  onSetPaused,
   onCancelJob,
   onCancelJobItem,
   onDownloadJobItem,
@@ -65,8 +70,8 @@ export function TaskQueueView({
   const [visibleItemLimits, setVisibleItemLimits] = useState<Record<string, number>>({});
   const [itemFilters, setItemFilters] = useState<Record<string, JobItemFilter>>({});
 
-  const toggleExpanded = (jobId: string) => {
-    setExpandedIds((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
+  const toggleExpanded = (jobId: string, expanded: boolean) => {
+    setExpandedIds((prev) => ({ ...prev, [jobId]: !expanded }));
   };
 
   const totals = useMemo(() => {
@@ -88,6 +93,7 @@ export function TaskQueueView({
       if (filter === 'active' && job.status !== 'running' && job.status !== 'pending') {
         return false;
       }
+      if (filter === 'paused' && job.status !== 'paused') return false;
       if (filter === 'success' && job.status !== 'success') {
         return false;
       }
@@ -126,10 +132,10 @@ export function TaskQueueView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            并发下载队列与文件保存
+            任务队列
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            真实从抖音 CDN 下载视频 MP4 与无水印图集原图至服务端目录，完成后可直接点击「打包下载 ZIP」或逐条保存到本机。
+            查看下载进度，重试失败作品，或将已完成的文件打包为 ZIP。
           </p>
         </div>
         <button
@@ -149,13 +155,13 @@ export function TaskQueueView({
           </div>
         </div>
         <div className="px-5 py-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">真实下载成功</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">下载成功</div>
           <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
             {totals.success}
           </div>
         </div>
         <div className="px-5 py-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">增量去重跳过</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">已跳过</div>
           <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-amber-700 dark:text-amber-400">
             {totals.skipped}
           </div>
@@ -172,12 +178,13 @@ export function TaskQueueView({
         <div
           role="tablist"
           aria-label="按任务状态筛选"
-          className="inline-flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800/80 rounded-lg"
+          className="inline-flex max-w-full overflow-x-auto items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800/80 rounded-lg"
         >
           {(
             [
               ['all', '全部任务'],
               ['active', '进行中'],
+              ['paused', '已暂停'],
               ['success', '已完成'],
               ['attention', '部分 / 失败'],
             ] as const
@@ -224,10 +231,10 @@ export function TaskQueueView({
       ) : filteredJobs.length === 0 ? (
         <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-xl py-14 px-6 text-center">
           <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-            暂无真实下载任务
+            {jobs.length ? '没有符合筛选条件的任务' : '暂无下载任务'}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            前往批量下载页粘贴抖音视频、图文或博主主页链接，解析后即可下载真实媒体文件到本地。
+            {jobs.length ? '请调整筛选条件或搜索关键词。' : '添加视频、图文或主页链接，即可创建任务。'}
           </p>
           <button
             type="button"
@@ -243,6 +250,7 @@ export function TaskQueueView({
             const expanded = expandedIds[job.jobId] ?? idx === 0;
             const statusMeta = JOB_STATUS_META[job.status];
             const isActive = job.status === 'pending' || job.status === 'running';
+            const paused = job.status === 'paused';
             const hasRetryable = job.items.some(
               (i) => i.status === 'failed' || i.status === 'cancelled',
             );
@@ -252,12 +260,12 @@ export function TaskQueueView({
                 key={job.jobId}
                 className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
               >
-                <div className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="px-5 py-4 flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-4">
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => toggleExpanded(job.jobId)}
+                        onClick={() => toggleExpanded(job.jobId, expanded)}
                         aria-expanded={expanded}
                         aria-label={`${expanded ? '收起' : '展开'}任务 ${job.label} 的明细`}
                         className="p-1 -ml-1 rounded text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
@@ -289,7 +297,7 @@ export function TaskQueueView({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 pl-6 lg:pl-0 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 pl-0 2xl:max-w-[56%]">
                     <div className="w-24 flex items-center gap-2 mr-1">
                       <div className="flex-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                         <div
@@ -316,11 +324,19 @@ export function TaskQueueView({
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 transition-colors whitespace-nowrap"
                       >
                         <Archive className="w-3.5 h-3.5" aria-hidden="true" />
-                        打包下载全部 ({job.downloadableCount}) .zip
+                        打包 ZIP ({job.downloadableCount})
                       </a>
                     )}
 
-                    {isActive && (
+                    {(paused || (isActive && job.pending > 0)) && (
+                      <button type="button" onClick={() => onSetPaused(job.jobId, !paused)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800">
+                        {paused ? <Play size={14} /> : <Pause size={14} />}
+                        {paused ? '继续下载' : '暂停排队'}
+                      </button>
+                    )}
+
+                    {(paused || isActive) && (
                       <button
                         type="button"
                         onClick={() => onCancelJob(job.jobId)}
@@ -371,6 +387,11 @@ export function TaskQueueView({
                   </div>
                 </div>
 
+                {paused && (
+                  <p className="px-5 pb-4 text-xs text-amber-700 dark:text-amber-400">
+                    {job.pending} 个作品等待继续下载{job.running > 0 && `，正在下载的 ${job.running} 个作品会先完成`}
+                  </p>
+                )}
                 {job.warnings && job.warnings.length > 0 && (
                   <div className="mx-5 mb-4 rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 p-3 space-y-1.5">
                     {job.warnings.map((w, i) => (

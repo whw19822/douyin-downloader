@@ -548,10 +548,6 @@ export async function resolveShortUrlRedirect(
       'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9',
   };
-  if (options.cookieString?.trim()) {
-    headers.Cookie = options.cookieString.trim();
-  }
-
   const redirectChain: string[] = [initialUrl];
   const visited = new Set<string>([initialUrl]);
   let currentUrl = initialUrl;
@@ -561,10 +557,17 @@ export async function resolveShortUrlRedirect(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
     try {
+      const target = new URL(currentUrl);
+      if (target.port || target.username || target.password) {
+        clearTimeout(timer);
+        return null;
+      }
+      const cookie = options.cookieString?.trim();
       response = await fetchFn(currentUrl, {
         method: 'GET',
         redirect: 'manual',
-        headers,
+        headers: cookie && target.protocol === 'https:' && /(^|\.)douyin\.com$/.test(target.hostname)
+          ? { ...headers, Cookie: cookie } : headers,
         signal: controller.signal,
       });
     } catch {
@@ -574,6 +577,10 @@ export async function resolveShortUrlRedirect(
     clearTimeout(timer);
 
     const location = response.headers.get('location');
+    if (response.status >= 300 || (response.headers.get('content-type') &&
+        !response.headers.get('content-type')?.includes('text/html'))) {
+      await response.body?.cancel().catch(() => undefined);
+    }
     if (location && REDIRECT_STATUS_CODES.has(response.status)) {
       let nextUrl: URL;
       try {
@@ -612,7 +619,8 @@ export async function resolveShortUrlRedirect(
       const contentType = response.headers.get('content-type') || '';
       if (!contentType || contentType.includes('text/html')) {
         try {
-          const html = await response.text();
+          const bodyTimer = setTimeout(() => controller.abort(), timeoutMs);
+          const html = await response.text().finally(() => clearTimeout(bodyTimer));
           const htmlTarget = extractHtmlRedirectUrl(html, currentUrl);
           if (htmlTarget && !visited.has(htmlTarget)) {
             visited.add(htmlTarget);
@@ -681,23 +689,24 @@ export async function resolveParsedLinks(
   links: ParsedLink[],
   options: ShortUrlResolveOptions = {},
 ): Promise<ParsedLink[]> {
-  return Promise.all(
-    links.map(async (link, idx) => {
-      if (link.type !== 'short') return link;
-      const redirectResult = await resolveShortUrlRedirect(
-        link.originalUrl,
-        options,
-      );
-      if (!redirectResult) return link;
-      const reparsed = parseDouyinUrl(redirectResult.resolvedUrl, idx);
-      return {
+  const result = links.slice();
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < links.length) {
+      const index = cursor++;
+      const link = links[index];
+      if (link.type !== 'short') continue;
+      const resolved = await resolveShortUrlRedirect(link.originalUrl, options);
+      if (!resolved) continue;
+      const reparsed = parseDouyinUrl(resolved.resolvedUrl, index);
+      result[index] = {
         ...reparsed,
         id: link.id,
         originalUrl: link.originalUrl,
-        resolvedUrl:
-          buildCanonicalDouyinUrl(reparsed.type, reparsed.targetId) ||
-          redirectResult.resolvedUrl,
+        resolvedUrl: buildCanonicalDouyinUrl(reparsed.type, reparsed.targetId) || resolved.resolvedUrl,
       };
-    }),
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, links.length) }, worker));
+  return result;
 }

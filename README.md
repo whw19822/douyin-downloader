@@ -4,6 +4,17 @@
 
 ---
 
+## 1.1 使用指南
+
+1. 在「批量下载」粘贴一个或多个链接。按 **⌘ / Ctrl + Enter** 解析预览，或直接下载全部有效链接。
+2. 在预览区按标题、作者或作品 ID 搜索。「仅选匹配项」会替换之前的勾选，单独搜索不会改变勾选。切换工作区会保留预览，修改链接、Cookie 或解析条件会清空旧结果。
+3. 在「任务队列」选择「暂停排队」，当前正在下载的作品会先完成。待下载列表重启后仍会保留，点击「继续下载」恢复。暂停按作品生效，不支持按字节断点续传。单独下载和重试共用该任务的并发额度。
+4. 在「已存档案」勾选「只看本地缺失」定位待补作品。缺失补下模式检查已记录文件的存在性、类型和大小，不能识别等长内容损坏。Google Drive 已归档的作品沿用云端记录判断。
+
+下载连续 45 秒没有收到数据时会触发超时并按任务设置重试。程序会拒绝空文件、明显的网页错误响应和与声明长度不符的未压缩文件。含 `{id}` 的命名模板在长标题截断时仍保留作品 ID。
+
+**配置与隐私**　默认导出的 YAML 不含 Cookie 和代理地址。需要携带凭据时，在「热点与配置」的 YAML 预览区勾选后使用该区域的复制或下载按钮。设置文件仍在本地明文保存，请妥善保管数据目录。仅下载你有权保存的作品。
+
 ## 核心功能
 
 ### 1. 全量批量解析与实时分页进度
@@ -41,28 +52,39 @@
 
 ## 本地 Web 运行
 
-需要 **Node.js 20+**。
+需要 **Node.js 22.12+** 和 npm。Web 版解析主页等内容时需要 Chrome 或 Chromium，可通过 `CHROME_PATH` 指定路径。
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
-默认监听 `http://0.0.0.0:3000`。
+浏览器打开 [本地工作台](http://127.0.0.1:3000)。生产模式先执行 `npm run build`，再执行 `npm start`。默认仅监听本机。可通过进程环境变量 `HOST`、`PORT` 修改。服务没有账号认证，避免暴露到公网或不受信任的网络。
+
+默认配置和档案目录为 `.douyin-studio-data/`，下载目录为 `Downloaded/`。可通过 `DOUYIN_DATA_DIR` 和 `DOUYIN_DOWNLOAD_BASE_DIR` 指定。升级前建议备份这两个目录。macOS 桌面版沿用原有应用数据目录。
+
+## Docker 运行
+
+```bash
+docker build -t douyin-studio .
+docker run --rm --init -p 127.0.0.1:3000:3000 \
+  -v douyin-data:/data -v douyin-downloads:/downloads douyin-studio
+```
+
+镜像包含 Chromium，使用非 root 用户运行。命名卷分别保存设置与档案、媒体文件。
 
 ## 检查与测试
 
 ```bash
-npm run lint
-npm test
-npm run build
+npm run check             # Lint、单元测试、类型检查及 Web 和 Electron 构建
+node scripts/smoke-server.mjs  # 构建后，用临时目录检查 HTTP、队列、档案和 ZIP
 ```
 
 ## 打包与运行 macOS 桌面应用（Apple Silicon `arm64`）
 
 ```bash
 # 安装依赖
-npm install
+npm ci
 
 # 1. 构建并本地预览 Electron 桌面窗口
 npm run electron:preview
@@ -73,6 +95,8 @@ npm run dist:mac
 # 3. 仅生成本地 .app 目录包（快速用于本机安装）
 npm run dist:mac:dir
 ```
+
+本地构建默认使用 macOS 临时签名（ad hoc），未做 Apple 公证。正式分发时请使用开发者签名和公证流程。
 
 桌面版内置本地服务端与内置 Chromium 抓取会话，默认下载目录为 `~/Downloads/DouyinBatchStudio`（可在设置中调用访达自定义，或切换到 **Google Drive 桌面版**）。
 

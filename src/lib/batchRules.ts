@@ -66,20 +66,15 @@ export function summarizeJobItems(items: JobItem[]) {
 }
 
 function escapeYamlString(val: string): string {
-  const safe = val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return `"${safe}"`;
+  return JSON.stringify(val);
 }
 
 export function generateConfigYaml(
   links: string[],
   settings: BatchSettings,
+  includeCredentials = false,
 ): string {
-  const effectiveLinks =
-    links.length > 0
-      ? links
-      : ['https://www.douyin.com/user/MS4wLjABAAAA6O7EZyfDRYXxJrUTpf91K3tmB4rBROkAw-nYMfld8ss'];
-
-  const linkLines = effectiveLinks.map((u) => `  - ${u}`).join('\n');
+  const linkLines = links.map((u) => `  - ${escapeYamlString(u)}`).join('\n');
   const modeLines = (settings.modes.length > 0 ? settings.modes : ['post'])
     .map((m) => `  - ${m}`)
     .join('\n');
@@ -87,10 +82,9 @@ export function generateConfigYaml(
   const lines = [
     '# 由 抖存批量工作台（免内测码开源版）生成',
     '# 兼容 douyin-downloader CLI 引擎',
-    'link:',
-    linkLines,
+    links.length ? `link:\n${linkLines}` : 'link: []',
     '',
-    `path: ${settings.downloadPath || './Downloaded/'}`,
+    `path: ${escapeYamlString(settings.downloadPath || './Downloaded/')}`,
     '',
     `video: ${settings.includeVideo}`,
     `music: ${settings.includeMusic}`,
@@ -128,7 +122,7 @@ export function generateConfigYaml(
     `thread: ${settings.concurrency}`,
     `retry_times: ${settings.retryTimes}`,
     `rate_limit: ${settings.rateLimitPerSec}`,
-    `proxy: ${escapeYamlString(settings.proxyUrl || '')}`,
+    `proxy: ${escapeYamlString(includeCredentials ? settings.proxyUrl : '')}`,
     'database: true',
     'database_path: dy_downloader.db',
     `video_quality: ${settings.videoQuality}`,
@@ -140,7 +134,7 @@ export function generateConfigYaml(
     '  page_size: 20',
   ];
 
-  if (settings.cookieString.trim()) {
+  if (includeCredentials && settings.cookieString.trim()) {
     lines.push('', `cookies: ${escapeYamlString(settings.cookieString.trim())}`);
   }
 
@@ -151,12 +145,13 @@ export function generateCliCommand(
   links: string[],
   settings: BatchSettings,
 ): string {
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const args = ['douyin-dl', '-c', 'config.yml', '-t', String(settings.concurrency)];
   if (settings.downloadPath && settings.downloadPath !== './Downloaded/') {
-    args.push('-p', `"${settings.downloadPath}"`);
+    args.push('-p', quote(settings.downloadPath));
   }
   for (const url of links.slice(0, 3)) {
-    args.push('-u', `"${url}"`);
+    args.push('-u', quote(url));
   }
   if (links.length > 3) {
     args.push(`# 其余 ${links.length - 3} 条链接已写入 config.yml`);

@@ -312,3 +312,23 @@ test('resolveShortUrlRedirect follows multi-hop redirects and re-parses collecti
     'https://www.douyin.com/collection/7234567890123456789',
   );
 });
+
+test('bulk short links resolve with at most six simultaneous requests in input order', async () => {
+  const { links } = parseBatchInput(Array.from({ length: 18 }, (_, i) =>
+    `https://v.douyin.com/testBatch${i}/`).join('\n'));
+  assert.equal(links.length, 18);
+  let active = 0;
+  let peak = 0;
+  const resolved = await resolveParsedLinks(links, {
+    fetchImpl: async (url) => {
+      const id = Number(String(url).match(/testBatch(\d+)/)?.[1]);
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 6 - id % 6));
+      active--;
+      return Response.redirect(`https://www.douyin.com/video/73948123456789011${String(id).padStart(2, '0')}`, 302);
+    },
+  });
+  assert.equal(peak, 6);
+  assert.deepEqual(resolved.map((link) => link.originalUrl), links.map((link) => link.originalUrl));
+  assert.ok(resolved.every((link) => link.type === 'video'));
+});

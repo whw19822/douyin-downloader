@@ -19,7 +19,7 @@ async function main() {
       bundle: true,
       platform: 'node',
       format: 'cjs',
-      target: 'node20',
+      target: 'node22',
       external: ['electron'],
       sourcemap: false,
       logLevel: 'info',
@@ -32,24 +32,13 @@ async function main() {
       bundle: true,
       platform: 'node',
       format: 'cjs',
-      target: 'node20',
+      target: 'node22',
       external: ['electron'],
       sourcemap: false,
       logLevel: 'info',
     }),
 
-    // Embedded Express backend server (ESM, runtime deps externalized to node_modules)
-    build({
-      entryPoints: [path.join(ROOT, 'server.ts')],
-      outfile: path.join(OUT_DIR, 'server.mjs'),
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      target: 'node20',
-      external: ['express', 'cors', 'archiver', 'vite'],
-      sourcemap: false,
-      logLevel: 'info',
-    }),
+    fs.copyFile(path.join(ROOT, 'dist-server/server.mjs'), path.join(OUT_DIR, 'server.mjs')),
   ]);
 
   console.log('Electron main, preload, and embedded server compiled to dist-electron/');

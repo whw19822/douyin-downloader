@@ -17,7 +17,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
   });
 
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+  if (!data) throw new Error(`服务未返回有效数据 (${res.status})，请检查连接`);
   if (!res.ok) {
     throw new Error(data.error || `请求失败 (${res.status})`);
   }
@@ -106,6 +107,13 @@ export function createBatchJobApi(
     method: 'POST',
     body: JSON.stringify({ ...payload, settings }),
   });
+}
+
+export function setJobPausedApi(jobId: string, paused: boolean) {
+  return requestJson<{ job: BatchJob }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/${paused ? 'pause' : 'resume'}`,
+    { method: 'POST' },
+  );
 }
 
 export function cancelJobApi(jobId: string) {

@@ -21,6 +21,7 @@ files:
   - "!release/**"
 
 mac:
+  identity: "-"
   category: public.app-category.utilities
   icon: build/icon.png
   hardenedRuntime: true

@@ -26,3 +26,25 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+@layer base {
+  :root { color-scheme: light; }
+  :root.dark { color-scheme: dark; }
+  button:enabled, summary, select, input[type="checkbox"] { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  button, a, summary { transition: background-color .16s, color .16s, border-color .16s; }
+  :is(button, input, textarea, a, select, summary) { scroll-margin-top: 80px; }
+  summary::-webkit-details-marker { display: none; }
+  details[open] > summary svg { transform: rotate(180deg); }
+  main section, main article { box-shadow: 0 2px 5px rgb(15 23 42 / .03); }
+}
+:focus-visible { outline: 2px solid #f43f5e; outline-offset: 2px; }
+@media (min-width: 900px) {
+  .studio-grid { grid-template-columns: minmax(0, 1fr) clamp(338px, 30vw, 412px); }
+}
+@media (pointer: coarse) {
+  button, select, input:not([type="checkbox"]), summary { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}

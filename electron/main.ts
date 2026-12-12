@@ -334,7 +334,7 @@ function registerIpcHandlers(): void {
       typeof customPath === 'string' &&
       path.isAbsolute(customPath) &&
       !customPath.includes('..') &&
-      fs.existsSync(customPath)
+      fs.statSync(customPath, { throwIfNoEntry: false })?.isDirectory()
         ? customPath
         : fallback;
 
@@ -379,6 +379,10 @@ function createMainWindow(targetUrl: string): BrowserWindow {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (new URL(url).origin !== new URL(targetUrl).origin) event.preventDefault();
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {

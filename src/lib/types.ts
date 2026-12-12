@@ -96,6 +96,7 @@ export interface BatchSettings {
 }
 
 export type JobStatus =
+  | 'paused'
   | 'pending'
   | 'running'
   | 'success'
@@ -134,6 +135,7 @@ export interface JobItem {
   filename: string;
   folderName: string;
   status: JobItemStatus;
+  ignoreSizeLimit?: boolean;
   skippedReason?: 'incremental' | 'oversized';
   progress: number;
   retries: number;
